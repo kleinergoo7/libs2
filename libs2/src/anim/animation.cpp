@@ -457,10 +457,16 @@ void segment_set_quat(LocalBone& bone, Attribute attribute, const Quat& value)
 
 void segment_set_float(LocalBone& bone, Attribute attribute, float value)
 {
-    if (attribute == Attribute::Scale) {
+    switch (attribute) {
+    case Attribute::Scale:
         bone.scale = value;
+        break;
+    case Attribute::Data:
+    case Attribute::User:
+        break; // flex/user channels are not materialized into poses
+    default:
+        s2::fail_parse("float animation segment targets a non-scalar channel");
     }
-    // Data/User channels are not materialized into poses.
 }
 
 Vec3 segment_vec3_at(const Segment& segment, size_t element, bool half_precision)
@@ -808,12 +814,11 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
             }
             const size_t data_start = 8 + static_cast<size_t>(num_elements) * 2;
             segment.data.assign(container.begin() + static_cast<ptrdiff_t>(data_start), container.end());
-            segment.enabled = segment.kind != DecoderKind::None &&
-                              (segment.attribute == Attribute::Position || segment.attribute == Attribute::Angle ||
-                               segment.attribute == Attribute::Scale);
-            if (segment.kind == DecoderKind::None && segment.attribute == Attribute::Position) {
+            if (segment.kind == DecoderKind::None) {
                 s2::fail(S2_ERR_UNSUPPORTED, "unhandled animation segment decoder");
             }
+            segment.enabled = segment.attribute == Attribute::Position ||
+                              segment.attribute == Attribute::Angle || segment.attribute == Attribute::Scale;
             animation->segments.push_back(std::move(segment));
         }
 
@@ -828,10 +833,10 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
             }
             if (auto flags = kv_get(anim, anim_value, "m_flags")) {
                 if (auto value = kv_get(anim, *flags, "m_bLooping")) clip.looping = kv_bool(*value);
-                const bool delta = kv_get(anim, *flags, "m_bDelta").has_value() &&
-                                   kv_bool(*kv_get(anim, *flags, "m_bDelta"));
-                const bool additive = kv_get(anim, *flags, "m_bAnimGraphAdditive").has_value() &&
-                                      kv_bool(*kv_get(anim, *flags, "m_bAnimGraphAdditive"));
+                const auto delta_value = kv_get(anim, *flags, "m_bDelta");
+                const bool delta = delta_value.has_value() && kv_bool(*delta_value);
+                const auto additive_value = kv_get(anim, *flags, "m_bAnimGraphAdditive");
+                const bool additive = additive_value.has_value() && kv_bool(*additive_value);
                 clip.additive = delta || additive;
             }
             const auto pdata = kv_get(anim, anim_value, "m_pData");
@@ -1009,10 +1014,15 @@ s2_result s2_animation_sample(const s2_animation* animation, size_t index, float
 
         std::vector<Mat4> worlds(bone_count);
         std::vector<char> computed(bone_count, 0);
+        std::vector<char> visiting(bone_count, 0);
         const std::function<Mat4(size_t)> world_of = [&](size_t i) -> Mat4 {
             if (computed[i]) {
                 return worlds[i];
             }
+            if (visiting[i]) {
+                s2::fail_parse("cyclic bone parent chain during animation sampling");
+            }
+            visiting[i] = 1;
             const LocalBone& local_bone = sampled[i];
             Mat4 local = mat_from_pos_quat_scale(local_bone.position, local_bone.rotation, local_bone.scale);
             Mat4 world = local;
@@ -1022,6 +1032,7 @@ s2_result s2_animation_sample(const s2_animation* animation, size_t index, float
             }
             worlds[i] = world;
             computed[i] = 1;
+            visiting[i] = 0;
             return world;
         };
         for (size_t i = 0; i < bone_count; ++i) {

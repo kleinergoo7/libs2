@@ -723,12 +723,14 @@ int main(int argc, char** argv)
         s2_animation* animation = nullptr;
         if (s2_animation_from_model(model, &animation, &error) == S2_OK) {
             size_t clip_index = static_cast<size_t>(-1);
+            std::string resolved_clip_name;
             const size_t clip_count = s2_animation_clip_count(animation);
             for (size_t ci = 0; ci < clip_count; ++ci) {
                 const char* name = nullptr;
                 if (s2_animation_clip_info(animation, ci, &name, nullptr, nullptr, nullptr, &error) == S2_OK &&
                     name != nullptr && (clip_name.empty() || clip_name == name)) {
                     clip_index = ci;
+                    resolved_clip_name = name;
                     break;
                 }
             }
@@ -736,8 +738,7 @@ int main(int argc, char** argv)
                 std::vector<float> world(bone_count * 16);
                 if (s2_animation_sample(animation, clip_index, clip_time, world.data(), world.size(),
                                         &error) == S2_OK) {
-                    const char* sampled_name = clip_name.c_str();
-                    std::printf("sampling clip '%s' at %.3fs\n", sampled_name, clip_time);
+                    std::printf("sampling clip '%s' at %.3fs\n", resolved_clip_name.c_str(), clip_time);
                     for (size_t bi = 0; bi < bone_count; ++bi) {
                         s2_bone_view bone_view{};
                         s2_model_bone_at(model, bi, &bone_view, &error);
@@ -751,6 +752,10 @@ int main(int argc, char** argv)
                 } else {
                     std::fprintf(stderr, "clip sample failed: %s\n", error.message);
                 }
+            }
+            if (clip_index == static_cast<size_t>(-1)) {
+                std::fprintf(stderr, "warning: clip '%s' not found; rendering bind pose\n",
+                             clip_name.c_str());
             }
             s2_animation_free(animation);
         } else {

@@ -261,7 +261,126 @@ struct AnimationHandle {
     ~AnimationHandle() { s2_animation_free(animation); }
 };
 
+std::string make_anim_text_swapped()
+{
+    std::vector<uint8_t> position_payload;
+    for (float x : {1.0f, 2.0f, 3.0f}) {
+        append_f32(position_payload, x);
+        append_f32(position_payload, 0.0f);
+        append_f32(position_payload, 0.0f);
+    }
+    std::vector<uint8_t> scale_payload;
+    for (float scale : {1.0f, 2.0f, 3.0f}) {
+        append_f32(scale_payload, scale);
+    }
+    // Decoder/attribute mismatch: segment 0 uses the float decoder on the
+    // Position channel and segment 1 the vector decoder on Scale.
+    const std::string position_container = blob_literal(make_segment(1, {0}, position_payload));
+    const std::string scale_container = blob_literal(make_segment(0, {0}, scale_payload));
+    return std::string(R"KV3({
+        m_animArray = [
+            {
+                m_name = "test"
+                fps = 2
+                m_flags = { m_bLooping = true m_bDelta = false m_bAnimGraphAdditive = false }
+                m_pData = {
+                    m_nFrames = 3
+                    m_frameblockArray = [
+                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1] }
+                    ]
+                }
+            }
+        ]
+        m_decoderArray = [
+            { m_szName = "CCompressedFullVector3" },
+            { m_szName = "CCompressedFullFloat" }
+        ]
+        m_segmentArray = [
+            { m_nLocalChannel = 0 m_container = )KV3") +
+           position_container + std::string(R"KV3( },
+            { m_nLocalChannel = 1 m_container = )KV3") +
+           scale_container + R"KV3( }
+        ]
+    })KV3";
+}
+
+bool build_and_sample(const std::vector<uint8_t>& bytes, s2_error& error)
+{
+    ResourceHandle resource;
+    if (s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource, &error) != S2_OK) {
+        return false;
+    }
+    ModelHandle model;
+    if (s2_model_from_resource(resource.resource, &model.model, &error) != S2_OK) {
+        return false;
+    }
+    AnimationHandle animation;
+    if (s2_animation_from_model(model.model, &animation.animation, &error) != S2_OK) {
+        return false;
+    }
+    std::array<float, 32> world{};
+    return s2_animation_sample(animation.animation, 0, 0.0f, world.data(), world.size(), &error) == S2_OK;
+}
+
 } // namespace
+
+TEST_CASE("animation rejects decoder and attribute mismatches")
+{
+    const std::vector<uint8_t> bytes = make_resource({
+        {S2_BLOCK_MVTX, make_vertices()},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(kMdat)},
+        {S2_BLOCK_CTRL, text_bytes(kCtrl)},
+        {S2_BLOCK_ANIM, text_bytes(make_anim_text_swapped())},
+        {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
+        {S2_BLOCK_DATA, text_bytes(kData)},
+    });
+    s2_error error{};
+    CHECK(!build_and_sample(bytes, error));
+    CHECK(error.code == S2_ERR_PARSE);
+}
+
+TEST_CASE("animation sampling rejects cyclic MDAT skeleton parents")
+{
+    const char* mdat_cyclic = R"KV3({
+        m_skeleton = {
+            m_bones = [
+                { m_boneName = "a" m_parentName = "b" m_invBindPose = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] },
+                { m_boneName = "b" m_parentName = "a" m_invBindPose = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] }
+            ]
+        }
+        m_sceneObjects = [
+            {
+                m_vMinBounds = [0, 0, 0]
+                m_vMaxBounds = [1, 1, 0]
+                m_drawCalls = [
+                    {
+                        m_nVertexCount = 4
+                        m_nIndexCount = 6
+                        m_nBaseVertex = 0
+                        m_nStartIndex = 0
+                        m_indexBuffer = { m_hBuffer = 0 }
+                        m_vertexBuffers = [ { m_hBuffer = 0 } ]
+                        m_material = "materials/synthetic.vmat"
+                        m_nPrimitiveType = 5
+                    }
+                ]
+            }
+        ]
+    })KV3";
+    const std::vector<uint8_t> bytes = make_resource({
+        {S2_BLOCK_MVTX, make_vertices()},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(mdat_cyclic)},
+        {S2_BLOCK_CTRL, text_bytes(kCtrl)},
+        {S2_BLOCK_ANIM, text_bytes(make_anim_text())},
+        {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
+        {S2_BLOCK_DATA, text_bytes("{}")},
+    });
+    s2_error error{};
+    CHECK(!build_and_sample(bytes, error));
+    CHECK(error.code == S2_ERR_PARSE);
+}
 
 TEST_CASE("synthetic animation samples position and scale channels")
 {
