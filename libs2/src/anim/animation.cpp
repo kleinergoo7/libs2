@@ -793,8 +793,8 @@ s2_result s2_animation_from_ag2_clip(s2_asset_source* source, const char* clip_p
             s2::fail_parse("AnimGraph2 clip DATA is not KV3");
         }
         Ag2Clip ag2 = parse_ag2_clip(clip_doc.document, kv_root(clip_doc.document));
-        if (ag2.offsets.size() != static_cast<size_t>(std::max<int32_t>(ag2.frame_count, 0))) {
-            s2::fail_parse("AnimGraph2 pose offsets do not match the frame count");
+        if (ag2.offsets.size() < static_cast<size_t>(std::max<int32_t>(ag2.frame_count, 0))) {
+            s2::fail_parse("AnimGraph2 pose offsets are fewer than the frame count");
         }
 
         Clip clip;
@@ -1214,14 +1214,16 @@ void decode_ag2_frame(const Ag2Clip& ag2, int32_t frame,
     if (frame < 0 || static_cast<size_t>(frame) >= ag2.offsets.size()) {
         s2::fail_bounds("AnimGraph2 frame index out of range");
     }
-    const uint16_t* words = reinterpret_cast<const uint16_t*>(ag2.pose_data.data());
     const size_t total_words = ag2.pose_data.size() / 2;
     size_t cursor = static_cast<size_t>(ag2.offsets[static_cast<size_t>(frame)]);
     auto take_word = [&]() -> uint16_t {
         if (cursor >= total_words) {
             s2::fail_bounds("AnimGraph2 pose data is truncated");
         }
-        return words[cursor++];
+        uint16_t word = 0;
+        std::memcpy(&word, ag2.pose_data.data() + cursor * 2, 2);
+        ++cursor;
+        return word;
     };
     const size_t track_count = std::min(ag2.tracks.size(), bones.size());
     for (size_t i = 0; i < track_count; ++i) {

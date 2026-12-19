@@ -844,7 +844,9 @@ int main(int argc, char** argv)
             !ag2_path.empty() ? s2_animation_from_ag2_clip(source, ag2_path.c_str(), model, &animation, &error)
                               : s2_animation_from_model(model, &animation, &error);
         if (animation_result == S2_OK) {
+            bool sampling_handled = false;
             if (sequence_requested) {
+                sampling_handled = true;
                 size_t seq_index = static_cast<size_t>(-1);
                 for (size_t si = 0; si < s2_animation_sequence_count(animation); ++si) {
                     s2_sequence_view sequence_view{};
@@ -877,7 +879,7 @@ int main(int argc, char** argv)
                     }
                 }
             }
-            if (!clip_sampled) {
+            if (!clip_sampled && !sampling_handled) {
             size_t clip_index = static_cast<size_t>(-1);
             std::string resolved_clip_name;
             const size_t clip_count = s2_animation_clip_count(animation);

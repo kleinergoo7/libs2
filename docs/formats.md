@@ -105,7 +105,9 @@ Everything below is verified against a real Counter-Strike 2 installation
   channel remapping against the model skeleton, frame blocks, and
   sampling with interpolation, looping wrap, clamp, and additive
   composition over the bind pose. `s2_animation_sample` returns bone
-  world matrices. Frames are seeded from the decomposed bind pose
+  world matrices. Sequence references that do not resolve to a clip in
+  the same ANIM block are skipped (their weight is dropped and the
+  remaining weights renormalize). Frames are seeded from the decomposed bind pose
   (including bind scale), where ValveResourceFormat seeds scale 1;
   identical for unit-scale skeletons.
 - Binary KV3 blobs (LZ4 chained frames, Zstd, uncompressed) are

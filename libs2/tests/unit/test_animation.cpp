@@ -637,7 +637,7 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
             }
         ]
         m_compressedPoseData = )KV3") + pose_blob + R"KV3(
-        m_compressedPoseOffsets = [0, 4]
+        m_compressedPoseOffsets = [0, 4, 8]
     })KV3";
 
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_ag2_test";
