@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -171,6 +172,7 @@ struct s2_map {
         std::string load_error_message;
     };
     std::vector<Instance> instances;
+    mutable std::mutex load_mutex; // serializes lazy instance loading
 
     struct Entity {
         std::string classname;
@@ -207,6 +209,7 @@ s2_map* check_handle(const s2_map* map)
 
 void ensure_instance_loaded(s2_map* handle, size_t index)
 {
+    std::lock_guard lock(handle->load_mutex);
     s2_map::Instance& instance = handle->instances[index];
     if (instance.model != nullptr) {
         return;
@@ -419,7 +422,7 @@ size_t s2_map_mesh_count(const s2_map* map)
             try {
                 ensure_instance_loaded(handle, i);
                 total += s2_model_mesh_count(handle->instances[i].model);
-            } catch (...) {
+            } catch (const s2::Error&) {
                 // Failed instances contribute zero meshes.
             }
         }
@@ -456,7 +459,7 @@ s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uin
         for (size_t i = 0; i < handle->instances.size(); ++i) {
             try {
                 ensure_instance_loaded(handle, i);
-            } catch (...) {
+            } catch (const s2::Error&) {
                 continue; // failed instances are skipped in the flattened space
             }
             const size_t count = s2_model_mesh_count(handle->instances[i].model);

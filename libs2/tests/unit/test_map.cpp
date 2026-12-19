@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -195,10 +196,8 @@ struct MapHandle {
 
 } // namespace
 
-TEST_CASE("synthetic map loads world nodes, instances and entities")
+void write_synthetic_map(const std::filesystem::path& root)
 {
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_map_test";
-    std::filesystem::remove_all(root);
 
     const std::string world_kv = R"KV3({
         m_worldNodes = [
@@ -257,6 +256,14 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
                    {S2_BLOCK_MDAT, text_bytes(kModelMdat)},
                    {S2_BLOCK_CTRL, text_bytes(kModelCtrl)},
                }));
+
+}
+
+TEST_CASE("synthetic map loads world nodes, instances and entities")
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_map_test";
+    std::filesystem::remove_all(root);
+    write_synthetic_map(root);
 
     SourceHandle source;
     s2_error error{};
@@ -348,6 +355,43 @@ TEST_CASE("empty synthetic world reports missing bounds")
     float bounds_min[3] = {};
     float bounds_max[3] = {};
     CHECK(s2_map_bounds(map.map, bounds_min, bounds_max, &error) == S2_ERR_NOT_FOUND);
+
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("synthetic map lazy loading is thread-safe")
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "libs2_map_concurrency_test";
+    std::filesystem::remove_all(root);
+    write_synthetic_map(root);
+
+    SourceHandle source;
+    s2_error error{};
+    REQUIRE(s2_asset_source_open_directory(root.c_str(), &source.source, &error) == S2_OK);
+    MapHandle map;
+    REQUIRE(s2_map_open(source.source, "maps/test/world.vwrld", &map.map, &error) == S2_OK);
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 100; ++i) {
+                s2_error local_error{};
+                size_t count = 0;
+                REQUIRE(s2_map_instance_mesh_count(map.map, 0, &count, &local_error) == S2_OK);
+                CHECK(count == 1);
+                CHECK(s2_map_instance_mesh_count(map.map, 1, &count, &local_error) == S2_ERR_NOT_FOUND);
+                s2_mesh_view mesh{};
+                uint32_t instance_index = 0;
+                REQUIRE(s2_map_mesh_at(map.map, 0, &mesh, &instance_index, &local_error) == S2_OK);
+                CHECK(instance_index == 0);
+                CHECK(mesh.vertex_count == 4);
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
 
     std::filesystem::remove_all(root);
 }
