@@ -470,7 +470,7 @@ Value parse_binary(const uint8_t* data, size_t size)
     if (dictionary_id != 0) {
         fail(S2_ERR_UNSUPPORTED, "binary KV3 compression dictionaries are not supported");
     }
-    (void)reader.read_u16(); // compression frame size
+    const uint16_t compression_frame_size = reader.read_u16();
     const int32_t count_bytes1 = reader.read_i32();
     const int32_t count_bytes4 = reader.read_i32();
     const int32_t count_bytes8 = reader.read_i32();
@@ -480,7 +480,7 @@ Value parse_binary(const uint8_t* data, size_t size)
     const int32_t size_uncompressed_total = reader.read_i32();
     const int32_t size_compressed_total = reader.read_i32();
     const int32_t count_blocks = reader.read_i32();
-    (void)reader.read_i32(); // size binary blobs
+    const int32_t size_binary_blobs = reader.read_i32();
     int32_t count_bytes2 = 0;
     int32_t size_block_compressed_sizes = 0;
     if (version >= 4) {
@@ -521,15 +521,45 @@ Value parse_binary(const uint8_t* data, size_t size)
         count_bytes2 < 0 || size_block_compressed_sizes < 0 || size_uncompressed1 < 0 ||
         size_compressed1 < 0 || size_uncompressed2 < 0 || size_compressed2 < 0 ||
         count_bytes1_b2 < 0 || count_bytes2_b2 < 0 || count_bytes4_b2 < 0 || count_bytes8_b2 < 0 ||
-        count_objects_b2 < 0) {
+        count_objects_b2 < 0 || count_blocks < 0 || size_binary_blobs < 0) {
         fail_parse("binary KV3 header contains negative sizes");
     }
-    if (count_blocks != 0) {
-        fail(S2_ERR_UNSUPPORTED, "binary KV3 with binary blobs is not supported yet");
+    if (count_blocks > 0 && version < 2) {
+        fail(S2_ERR_UNSUPPORTED, "binary KV3 blobs require version 2 or newer");
     }
 
-    const std::vector<uint8_t> buffer1 = read_buffer_data(
-        reader, compression, static_cast<size_t>(size_uncompressed1), static_cast<size_t>(size_compressed1));
+    // Before version 5, Zstd stores the buffer and blobs as one frame
+    // pair: decompressing yields the buffer followed by the blob bytes.
+    const bool legacy_zstd_blobs = version < 5 && compression == 2 && count_blocks > 0;
+    std::vector<uint8_t> buffer1;
+    std::vector<uint8_t> legacy_blob_tail;
+    if (legacy_zstd_blobs) {
+        std::vector<uint8_t> full = read_buffer_data(
+            reader, compression,
+            static_cast<size_t>(size_uncompressed_total) + static_cast<size_t>(size_binary_blobs),
+            static_cast<size_t>(size_compressed_total));
+        if (full.size() < static_cast<size_t>(size_uncompressed_total)) {
+            fail_parse("legacy binary KV3 buffer is truncated");
+        }
+        buffer1.assign(full.begin(), full.begin() + size_uncompressed_total);
+        legacy_blob_tail.assign(full.begin() + size_uncompressed_total, full.end());
+    } else {
+        buffer1 = read_buffer_data(reader, compression, static_cast<size_t>(size_uncompressed1),
+                                   static_cast<size_t>(size_compressed1));
+    }
+
+    std::vector<int32_t> blob_lengths;
+    const uint8_t* frame_sizes = nullptr;
+    size_t frame_sizes_size = 0;
+    const auto read_blob_lengths = [&](const uint8_t* table) {
+        blob_lengths.clear();
+        blob_lengths.reserve(static_cast<size_t>(count_blocks));
+        for (int32_t i = 0; i < count_blocks; ++i) {
+            int32_t length = 0;
+            std::memcpy(&length, table + static_cast<size_t>(i) * 4, 4);
+            blob_lengths.push_back(length);
+        }
+    };
 
     Context context;
     context.version = version;
@@ -582,14 +612,34 @@ Value parse_binary(const uint8_t* data, size_t size)
             fail_parse("binary KV3 buffer 2 is missing its types or trailer");
         }
         offset2 += context.types_size;
-        uint32_t trailer = 0;
-        std::memcpy(&trailer, buffer2.data() + offset2, 4);
-        if (trailer != kTrailer) {
-            fail_parse("binary KV3 buffer 2 has an invalid trailer");
-        }
-        offset2 += 4;
-        if (offset2 + static_cast<size_t>(size_block_compressed_sizes) != buffer2.size()) {
-            fail_parse("binary KV3 buffer 2 has trailing bytes");
+        if (count_blocks > 0) {
+            const size_t table_bytes = static_cast<size_t>(count_blocks) * 4 + 4;
+            if (offset2 + table_bytes + static_cast<size_t>(size_block_compressed_sizes) >
+                buffer2.size()) {
+                fail_parse("binary KV3 buffer 2 is missing its blob table");
+            }
+            read_blob_lengths(buffer2.data() + offset2);
+            uint32_t trailer = 0;
+            std::memcpy(&trailer, buffer2.data() + offset2 + static_cast<size_t>(count_blocks) * 4, 4);
+            if (trailer != kTrailer) {
+                fail_parse("binary KV3 blob table has an invalid trailer");
+            }
+            offset2 += table_bytes;
+            frame_sizes = buffer2.data() + offset2;
+            frame_sizes_size = buffer2.size() - offset2;
+            if (frame_sizes_size != static_cast<size_t>(size_block_compressed_sizes)) {
+                fail_parse("binary KV3 frame size table does not match its header");
+            }
+        } else {
+            uint32_t trailer = 0;
+            std::memcpy(&trailer, buffer2.data() + offset2, 4);
+            if (trailer != kTrailer) {
+                fail_parse("binary KV3 buffer 2 has an invalid trailer");
+            }
+            offset2 += 4;
+            if (offset2 + static_cast<size_t>(size_block_compressed_sizes) != buffer2.size()) {
+                fail_parse("binary KV3 buffer 2 has trailing bytes");
+            }
         }
     } else {
         // Single buffer: lanes, strings, types, trailer.
@@ -627,16 +677,129 @@ Value parse_binary(const uint8_t* data, size_t size)
         context.types = buffer1.data() + types_start;
         context.types_size = types_length;
         const size_t after_types = types_start + types_length;
-        if (after_types + 4 > buffer1.size()) {
-            fail_parse("binary KV3 is missing its trailer");
+        if (count_blocks > 0) {
+            const size_t table_bytes = static_cast<size_t>(count_blocks) * 4 + 4;
+            if (after_types + table_bytes > buffer1.size()) {
+                fail_parse("binary KV3 is missing its blob table");
+            }
+            read_blob_lengths(buffer1.data() + after_types);
+            uint32_t trailer = 0;
+            std::memcpy(&trailer, buffer1.data() + after_types + static_cast<size_t>(count_blocks) * 4, 4);
+            if (trailer != kTrailer) {
+                fail_parse("binary KV3 blob table has an invalid trailer");
+            }
+            const size_t frame_table = after_types + table_bytes;
+            frame_sizes = buffer1.data() + frame_table;
+            frame_sizes_size = buffer1.size() - frame_table;
+        } else {
+            if (after_types + 4 > buffer1.size()) {
+                fail_parse("binary KV3 is missing its trailer");
+            }
+            uint32_t trailer = 0;
+            std::memcpy(&trailer, buffer1.data() + after_types, 4);
+            if (trailer != kTrailer) {
+                fail_parse("binary KV3 has an invalid trailer");
+            }
+            if (after_types + 4 + static_cast<size_t>(size_block_compressed_sizes) != buffer1.size()) {
+                fail_parse("binary KV3 buffer has trailing bytes");
+            }
         }
-        uint32_t trailer = 0;
-        std::memcpy(&trailer, buffer1.data() + after_types, 4);
-        if (trailer != kTrailer) {
-            fail_parse("binary KV3 has an invalid trailer");
+    }
+
+
+    if (count_blocks > 0) {
+        context.blobs.assign(static_cast<size_t>(count_blocks), {});
+        int64_t remaining = size_binary_blobs;
+        for (int32_t i = 0; i < count_blocks; ++i) {
+            const int32_t length = blob_lengths[static_cast<size_t>(i)];
+            if (length < 0 || length > remaining) {
+                fail_parse("binary KV3 blob length exceeds the remaining blob bytes");
+            }
+            remaining -= length;
+            context.blobs[static_cast<size_t>(i)].assign(static_cast<size_t>(length), 0);
         }
-        if (after_types + 4 + static_cast<size_t>(size_block_compressed_sizes) != buffer1.size()) {
-            fail_parse("binary KV3 buffer has trailing bytes");
+        if (remaining != 0 || blob_lengths.size() != static_cast<size_t>(count_blocks)) {
+            fail_parse("binary KV3 blob lengths do not add up to the blob size");
+        }
+
+        if (legacy_zstd_blobs) {
+            size_t offset = 0;
+            for (std::vector<uint8_t>& blob : context.blobs) {
+                if (offset + blob.size() > legacy_blob_tail.size()) {
+                    fail_parse("legacy binary KV3 blobs are truncated");
+                }
+                std::memcpy(blob.data(), legacy_blob_tail.data() + offset, blob.size());
+                offset += blob.size();
+            }
+        } else if (compression == 0) {
+            for (std::vector<uint8_t>& blob : context.blobs) {
+                const auto input = reader.take(blob.size());
+                std::memcpy(blob.data(), input.data(), blob.size());
+            }
+        } else if (compression == 1) {
+            if (compression_frame_size != 16384) {
+                fail(S2_ERR_UNSUPPORTED, "unsupported binary KV3 LZ4 frame size");
+            }
+            size_t frame_cursor = 0;
+            std::vector<uint8_t> history;
+            history.reserve(static_cast<size_t>(size_binary_blobs));
+            for (std::vector<uint8_t>& blob : context.blobs) {
+                size_t produced = 0;
+                while (produced < blob.size()) {
+                    if (frame_cursor + 2 > frame_sizes_size) {
+                        fail_parse("binary KV3 LZ4 frame sizes are exhausted");
+                    }
+                    uint16_t frame_length = 0;
+                    std::memcpy(&frame_length, frame_sizes + frame_cursor, 2);
+                    frame_cursor += 2;
+                    const auto frame = reader.take(frame_length);
+                    const size_t dictionary_size = std::min<size_t>(history.size(), 65535);
+                    const int written =
+                        dictionary_size > 0
+                            ? LZ4_decompress_safe_usingDict(
+                                  reinterpret_cast<const char*>(frame.data()),
+                                  reinterpret_cast<char*>(blob.data() + produced),
+                                  static_cast<int>(frame_length),
+                                  static_cast<int>(blob.size() - produced),
+                                  reinterpret_cast<const char*>(history.data() + history.size() -
+                                                                dictionary_size),
+                                  static_cast<int>(dictionary_size))
+                            : LZ4_decompress_safe(reinterpret_cast<const char*>(frame.data()),
+                                                  reinterpret_cast<char*>(blob.data() + produced),
+                                                  static_cast<int>(frame_length),
+                                                  static_cast<int>(blob.size() - produced));
+                    if (written <= 0) {
+                        fail_parse("failed to decompress LZ4 binary KV3 blob frame");
+                    }
+                    produced += static_cast<size_t>(written);
+                    history.insert(history.end(), blob.begin() + static_cast<ptrdiff_t>(produced - written),
+                                   blob.begin() + static_cast<ptrdiff_t>(produced));
+                }
+            }
+        } else if (compression == 2) {
+            const int64_t compressed_blob_bytes =
+                static_cast<int64_t>(size_compressed_total) - size_compressed1 - size_compressed2;
+            if (compressed_blob_bytes < 0) {
+                fail_parse("binary KV3 compressed blob size is negative");
+            }
+            std::vector<uint8_t> joined(static_cast<size_t>(size_binary_blobs));
+            const auto input = reader.take(static_cast<size_t>(compressed_blob_bytes));
+            const size_t written =
+                ZSTD_decompress(joined.data(), joined.size(), input.data(), input.size());
+            if (ZSTD_isError(written) || written != joined.size()) {
+                fail_parse("failed to decompress Zstd binary KV3 blobs");
+            }
+            size_t offset = 0;
+            for (std::vector<uint8_t>& blob : context.blobs) {
+                std::memcpy(blob.data(), joined.data() + offset, blob.size());
+                offset += blob.size();
+            }
+        } else {
+            fail(S2_ERR_UNSUPPORTED, "unsupported binary KV3 blob compression");
+        }
+
+        if (reader.read_u32() != kTrailer) {
+            fail_parse("binary KV3 blob stream has an invalid trailer");
         }
     }
 
@@ -645,6 +808,9 @@ Value parse_binary(const uint8_t* data, size_t size)
 
     if (context.types_position != context.types_size) {
         fail_parse("binary KV3 has unconsumed type data");
+    }
+    if (context.next_blob != context.blobs.size()) {
+        fail_parse("binary KV3 has unconsumed binary blobs");
     }
     if (version >= 5 && context.object_lengths.remaining() != 0) {
         fail_parse("binary KV3 has unconsumed object lengths");
