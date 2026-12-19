@@ -4,6 +4,7 @@
 #include <libs2/s2_model.h>
 #include <libs2/s2_resource.h>
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -184,7 +185,8 @@ struct ModelHandle {
 // Builds a synthetic model resource. vertex_block overrides the vertex
 // payload (for truncation tests).
 std::vector<uint8_t> make_model_resource(int vertex_block_index, int primitive_type,
-                                         const std::vector<uint8_t>* vertex_override = nullptr)
+                                         const std::vector<uint8_t>* vertex_override = nullptr,
+                                         const char* data_text = nullptr)
 {
     const std::string ctrl = format_text(kCtrlTemplate, vertex_block_index);
     const std::string mdat = format_text(kMdatTemplate, primitive_type);
@@ -194,7 +196,7 @@ std::vector<uint8_t> make_model_resource(int vertex_block_index, int primitive_t
         {S2_BLOCK_MIDX, make_indices()},
         {S2_BLOCK_MDAT, text_bytes(mdat.c_str())},
         {S2_BLOCK_CTRL, text_bytes(ctrl.c_str())},
-        {S2_BLOCK_DATA, text_bytes(kData)},
+        {S2_BLOCK_DATA, text_bytes(data_text != nullptr ? data_text : kData)},
     });
 }
 
@@ -342,6 +344,90 @@ TEST_CASE("synthetic model decodes one quad mesh")
     {
         s2_mesh_view out_of_range{};
         CHECK(s2_model_mesh_at(model.model, 7, &out_of_range, &error) == S2_ERR_BOUNDS);
+    }
+}
+
+TEST_CASE("synthetic skeleton composes rotation and non-uniform scale")
+{
+    // Child bone: 90 degrees about Z, scale (2,3,4), parent at origin.
+    // World = T(1,0,0) * Rz90 * S(2,3,4); the inverse bind pose must undo
+    // columns scaled per-axis. Row-scaling bugs change inv[1]/inv[4].
+    const char* data = R"KV3({
+        m_modelSkeleton = {
+            m_boneName = ["root", "child"]
+            m_nParent = [-1, 0]
+            m_bonePosParent = [[0, 0, 0], [1, 0, 0]]
+            m_boneRotParent = [[0, 0, 0, 1], [0, 0, 0.70710678, 0.70710678]]
+            m_boneScaleParent = [1, 1]
+        }
+        m_remappingTableStarts = [0]
+        m_remappingTable = [0, 1, 1, 1]
+    })KV3";
+    const char* scaled_data = R"KV3({
+        m_modelSkeleton = {
+            m_boneName = ["root", "child"]
+            m_nParent = [-1, 0]
+            m_bonePosParent = [[0, 0, 0], [1, 0, 0]]
+            m_boneRotParent = [[0, 0, 0, 1], [0, 0, 0.70710678, 0.70710678]]
+            m_boneScaleParent = [[1, 1, 1], [2, 3, 4]]
+        }
+    })KV3";
+
+    const auto load_bones = [&](const char* text) {
+        ResourceHandle resource;
+        s2_error error{};
+        const std::vector<uint8_t> bytes = make_model_resource(0, 5, nullptr, text);
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+        REQUIRE(s2_model_bone_count(model.model) == 2);
+        s2_bone_view bone{};
+        REQUIRE(s2_model_bone_at(model.model, 1, &bone, &error) == S2_OK);
+        return std::array<float, 16>{bone.inverse_bind_pose[0], bone.inverse_bind_pose[1], bone.inverse_bind_pose[2], bone.inverse_bind_pose[3],
+                                     bone.inverse_bind_pose[4], bone.inverse_bind_pose[5], bone.inverse_bind_pose[6], bone.inverse_bind_pose[7],
+                                     bone.inverse_bind_pose[8], bone.inverse_bind_pose[9], bone.inverse_bind_pose[10], bone.inverse_bind_pose[11],
+                                     bone.inverse_bind_pose[12], bone.inverse_bind_pose[13], bone.inverse_bind_pose[14], bone.inverse_bind_pose[15]};
+    };
+
+    SUBCASE("uniform scale")
+    {
+        const std::array<float, 16> inv = load_bones(data);
+        // Rz90 inverse = Rz-90; translation (1,0,0) -> (0,1,0) after inverse rotation.
+        CHECK(inv[1] == doctest::Approx(-1.0f));
+        CHECK(inv[4] == doctest::Approx(1.0f));
+        CHECK(inv[13] == doctest::Approx(1.0f));
+    }
+
+    SUBCASE("non-uniform scale")
+    {
+        const std::array<float, 16> inv = load_bones(scaled_data);
+        // A^-1 rows: [0, 1/2, 0], [-1/3, 0, 0], [0, 0, 1/4]; flat column-major:
+        CHECK(inv[1] == doctest::Approx(-1.0f / 3.0f)); // col0,row1
+        CHECK(inv[4] == doctest::Approx(0.5f));          // col1,row0
+        CHECK(inv[10] == doctest::Approx(0.25f));        // col2,row2
+        CHECK(inv[13] == doctest::Approx(1.0f / 3.0f));  // inv translation y
+        CHECK(inv[12] == doctest::Approx(0.0f));
+    }
+
+    SUBCASE("cyclic parents are rejected")
+    {
+        const char* cyclic = R"KV3({
+            m_modelSkeleton = {
+                m_boneName = ["a", "b"]
+                m_nParent = [1, 0]
+                m_bonePosParent = [[0, 0, 0], [0, 0, 0]]
+                m_boneRotParent = [[0, 0, 0, 1], [0, 0, 0, 1]]
+                m_boneScaleParent = [1, 1]
+            }
+        })KV3";
+        ResourceHandle resource;
+        s2_error error{};
+        const std::vector<uint8_t> bytes = make_model_resource(0, 5, nullptr, cyclic);
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        CHECK(s2_model_from_resource(resource.resource, &model.model, &error) == S2_ERR_PARSE);
     }
 }
 

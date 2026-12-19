@@ -595,14 +595,15 @@ Mat4Array mat_from_pos_quat_scale(const float pos[3], const float quat_in[4], co
     const float wx = w * x, wy = w * y, wz = w * z;
 
     Mat4Array m = mat_identity();
+    // Column-major: scale applies per column (col0 *= sx, col1 *= sy, col2 *= sz).
     m[0] = (1.0f - 2.0f * (yy + zz)) * scale_in[0];
-    m[1] = (2.0f * (xy + wz)) * scale_in[1];
-    m[2] = (2.0f * (xz - wy)) * scale_in[2];
-    m[4] = (2.0f * (xy - wz)) * scale_in[0];
+    m[1] = (2.0f * (xy + wz)) * scale_in[0];
+    m[2] = (2.0f * (xz - wy)) * scale_in[0];
+    m[4] = (2.0f * (xy - wz)) * scale_in[1];
     m[5] = (1.0f - 2.0f * (xx + zz)) * scale_in[1];
-    m[6] = (2.0f * (yz + wx)) * scale_in[2];
-    m[8] = (2.0f * (xz + wy)) * scale_in[0];
-    m[9] = (2.0f * (yz - wx)) * scale_in[1];
+    m[6] = (2.0f * (yz + wx)) * scale_in[1];
+    m[8] = (2.0f * (xz + wy)) * scale_in[2];
+    m[9] = (2.0f * (yz - wx)) * scale_in[2];
     m[10] = (1.0f - 2.0f * (xx + yy)) * scale_in[2];
     m[12] = pos[0];
     m[13] = pos[1];
@@ -672,12 +673,22 @@ float read_scalar_kv(s2_kv3* document, const std::optional<s2_kv3_value>& value,
         return fallback;
     }
     const auto& item = items[index];
-    if (item.type == S2_KV3_ARRAY) {
+    switch (item.type) {
+    case S2_KV3_DOUBLE:
+        return static_cast<float>(item.double_value);
+    case S2_KV3_INT:
+        return static_cast<float>(item.int_value);
+    case S2_KV3_UINT:
+        return static_cast<float>(item.uint_value);
+    case S2_KV3_BOOL:
+        return item.int_value != 0 ? 1.0f : 0.0f;
+    case S2_KV3_ARRAY: {
         const std::vector<float> components = read_floats_array(document, item);
         return components.empty() ? fallback : components[0];
     }
-    const std::vector<float> components = read_floats_array(document, item);
-    return components.empty() ? fallback : components[0];
+    default:
+        return fallback;
+    }
 }
 
 // Parses the DATA m_modelSkeleton parallel arrays and composes the bind
@@ -699,10 +710,15 @@ void parse_model_skeleton(s2_model& model, s2_kv3* document, const s2_kv3_value&
 
     std::vector<Mat4Array> worlds(names.size());
     std::vector<char> computed(names.size(), 0);
+    std::vector<char> visiting(names.size(), 0);
     const std::function<Mat4Array(size_t)> world_of = [&](size_t index) -> Mat4Array {
         if (computed[index]) {
             return worlds[index];
         }
+        if (visiting[index]) {
+            s2::fail_parse("cyclic bone parent chain in model skeleton");
+        }
+        visiting[index] = 1;
         const std::array<float, 3> pos = read_vec3_kv(document, positions, index);
         const std::array<float, 4> quat = read_vec4_kv(document, rotations, index);
         float scale_components[3] = {1, 1, 1};
@@ -730,6 +746,7 @@ void parse_model_skeleton(s2_model& model, s2_kv3* document, const s2_kv3_value&
         }
         worlds[index] = world;
         computed[index] = 1;
+        visiting[index] = 0;
         return world;
     };
 

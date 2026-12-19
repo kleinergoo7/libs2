@@ -689,6 +689,9 @@ int main(int argc, char** argv)
     // source Y axis through the origin so skinning is visibly exercised.
     const size_t bone_count = s2_model_bone_count(model);
     std::vector<Mat4> bone_skin(bone_count, identity());
+    if (bone_count > 256) {
+        std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
+    }
     if (pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
         const float angle = pose_angle_deg * 3.14159265f / 180.0f;
         const float c = std::cos(angle);
@@ -736,8 +739,9 @@ int main(int argc, char** argv)
 
         gl.use_program(program);
         if (loc_bones >= 0 && !bone_skin.empty()) {
-            gl.uniform_matrix4fv(loc_bones, static_cast<GLsizei>(bone_skin.size()), GL_FALSE,
-                                 bone_skin.data()->data());
+            const GLsizei upload =
+                static_cast<GLsizei>(std::min<size_t>(bone_skin.size(), 256));
+            gl.uniform_matrix4fv(loc_bones, upload, GL_FALSE, bone_skin.data()->data());
         }
         gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, model_matrix.data());
         gl.uniform_matrix4fv(loc_view, 1, GL_FALSE, view.data());
