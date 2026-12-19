@@ -2,6 +2,9 @@
 // text KV3. No CS2 installation required.
 #include <doctest.h>
 #include <libs2/s2_animation.h>
+#include <libs2/s2_asset_source.h>
+#include <filesystem>
+#include <fstream>
 #include <libs2/s2_model.h>
 #include <libs2/s2_resource.h>
 
@@ -594,4 +597,101 @@ TEST_CASE("synthetic sequence blends clips and applies bone mask")
                                              world.size(), &error) == S2_OK);
         CHECK(world[16 + 12] == doctest::Approx(1.0f));
     }
+}
+
+TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
+{
+    // Two tracks: root fully static, child dynamic translation+scale.
+    // Frame stride is 4 ushorts (3 translation + 1 scale).
+    std::vector<uint8_t> pose_words;
+    const uint16_t words[] = {0, 0, 0, 1, 2, 0, 0, 2};
+    for (uint16_t word : words) {
+        append_u16(pose_words, word);
+    }
+    const std::string pose_blob = blob_literal(pose_words);
+    const std::string clip_text = std::string(R"KV3({
+        m_skeleton = "test_skeleton"
+        m_nNumFrames = 2
+        m_flDuration = 10
+        m_bIsAdditive = false
+        m_trackCompressionSettings = [
+            {
+                m_translationRangeX = { m_flRangeStart = 0 m_flRangeLength = 0 }
+                m_translationRangeY = { m_flRangeStart = 0 m_flRangeLength = 0 }
+                m_translationRangeZ = { m_flRangeStart = 0 m_flRangeLength = 0 }
+                m_scaleRange = { m_flRangeStart = 1 m_flRangeLength = 0 }
+                m_constantRotation = [0, 0, 0, 1]
+                m_bIsRotationStatic = true
+                m_bIsTranslationStatic = true
+                m_bIsScaleStatic = true
+            },
+            {
+                m_translationRangeX = { m_flRangeStart = 0 m_flRangeLength = 65535 }
+                m_translationRangeY = { m_flRangeStart = 0 m_flRangeLength = 0 }
+                m_translationRangeZ = { m_flRangeStart = 0 m_flRangeLength = 0 }
+                m_scaleRange = { m_flRangeStart = 0 m_flRangeLength = 65535 }
+                m_constantRotation = [0, 0, 0, 1]
+                m_bIsRotationStatic = true
+                m_bIsTranslationStatic = false
+                m_bIsScaleStatic = false
+            }
+        ]
+        m_compressedPoseData = )KV3") + pose_blob + R"KV3(
+        m_compressedPoseOffsets = [0, 4]
+    })KV3";
+
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_ag2_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root / "clips");
+    {
+        std::ofstream stream(root / "clips/test.vnmclip_c", std::ios::binary);
+        const std::vector<uint8_t> bytes =
+            make_resource({{S2_BLOCK_DATA, text_bytes(clip_text.c_str())}});
+        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    const std::vector<uint8_t> model_bytes = make_resource({
+        {S2_BLOCK_MVTX, make_vertices()},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(kMdat)},
+        {S2_BLOCK_CTRL, text_bytes(kCtrl)},
+        {S2_BLOCK_DATA, text_bytes(kData)},
+    });
+    ResourceHandle resource;
+    s2_error error{};
+    REQUIRE(s2_resource_from_memory(model_bytes.data(), model_bytes.size(), nullptr, &resource.resource,
+                                    &error) == S2_OK);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+
+    s2_asset_source* source = nullptr;
+    REQUIRE(s2_asset_source_open_directory(root.c_str(), &source, &error) == S2_OK);
+
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_ag2_clip(source, "clips/test.vnmclip", model.model, &animation.animation,
+                                       &error) == S2_OK);
+    REQUIRE(s2_animation_clip_count(animation.animation) == 1);
+    const char* name = nullptr;
+    float fps = 0.0f;
+    uint32_t frames = 0;
+    float duration = 0.0f;
+    REQUIRE(s2_animation_clip_info(animation.animation, 0, &name, &fps, &frames, &duration, &error) == S2_OK);
+    REQUIRE(name != nullptr);
+    CHECK(std::string(name) == "test");
+    CHECK(frames == 2);
+    CHECK(duration == doctest::Approx(10.0f));
+    CHECK(fps == doctest::Approx(0.1f));
+
+    std::array<float, 32> world{};
+    REQUIRE(s2_animation_sample(animation.animation, 0, 0.0f, world.data(), world.size(), &error) == S2_OK);
+    CHECK(world[16 + 12] == doctest::Approx(0.0f));
+    CHECK(world[16 + 0] == doctest::Approx(1.0f));
+
+    // t=5s at derived fps 0.1 is halfway between frame 0 and frame 1.
+    REQUIRE(s2_animation_sample(animation.animation, 0, 5.0f, world.data(), world.size(), &error) == S2_OK);
+    CHECK(world[16 + 12] == doctest::Approx(1.0f));
+    CHECK(world[16 + 0] == doctest::Approx(1.5f));
+
+    s2_asset_source_free(source);
+    std::filesystem::remove_all(root);
 }

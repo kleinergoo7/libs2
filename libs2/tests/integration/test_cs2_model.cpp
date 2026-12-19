@@ -1,6 +1,7 @@
 // Model decoding against the real CS2 AK-47. Skipped when CS2 is absent.
 #include <doctest.h>
 #include <libs2/s2_animation.h>
+#include <libs2/s2_asset_source.h>
 #include <libs2/s2_model.h>
 #include <libs2/s2_resource.h>
 #include <libs2/s2_vpk.h>
@@ -221,4 +222,37 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
         seq_differs = seq_differs || seq_start[i] != seq_mid[i];
     }
     CHECK(seq_differs);
+
+    // AnimGraph2 clip (standalone vnmclip_c) on the model skeleton.
+    {
+        s2_asset_source* ag2_source = nullptr;
+        REQUIRE(s2_asset_source_open_vpk(pak.c_str(), &ag2_source, &error) == S2_OK);
+        AnimationHandle ag2;
+        REQUIRE(s2_animation_from_ag2_clip(
+                    ag2_source, "animation/anims/ui_anims/main_menu/ct/ct_main_menu_rifle_awp_idle.vnmclip",
+                    model.model, &ag2.animation, &error) == S2_OK);
+        CHECK(s2_animation_clip_count(ag2.animation) == 1);
+        const char* ag2_name = nullptr;
+        float ag2_fps = 0.0f;
+        uint32_t ag2_frames = 0;
+        float ag2_duration = 0.0f;
+        REQUIRE(s2_animation_clip_info(ag2.animation, 0, &ag2_name, &ag2_fps, &ag2_frames, &ag2_duration,
+                                       &error) == S2_OK);
+        MESSAGE("ag2 clip frames=" << ag2_frames << " duration=" << ag2_duration);
+        CHECK(ag2_frames == 552);
+        CHECK(ag2_duration == doctest::Approx(18.3667f).epsilon(0.01));
+        std::vector<float> ag2_a(7 * 16);
+        std::vector<float> ag2_b(7 * 16);
+        REQUIRE(s2_animation_sample(ag2.animation, 0, 0.0f, ag2_a.data(), ag2_a.size(), &error) == S2_OK);
+        REQUIRE(s2_animation_sample(ag2.animation, 0, 5.0f, ag2_b.data(), ag2_b.size(), &error) == S2_OK);
+        bool ag2_finite = true;
+        bool ag2_differs = false;
+        for (size_t i = 0; i < ag2_a.size(); ++i) {
+            ag2_finite = ag2_finite && std::isfinite(ag2_a[i]) && std::isfinite(ag2_b[i]);
+            ag2_differs = ag2_differs || ag2_a[i] != ag2_b[i];
+        }
+        CHECK(ag2_finite);
+        CHECK(ag2_differs);
+        s2_asset_source_free(ag2_source);
+    }
 }

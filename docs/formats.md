@@ -115,10 +115,17 @@ Everything below is verified against a real Counter-Strike 2 installation
   linear, 2D bilinear, and triangle-grid per ValveResourceFormat's
   AnimationFetch). `s2_animation_sample_sequence` blends referenced
   clip locals and applies the sequence bone mask over the bind pose.
+- AnimGraph2 clips (`vnmclip_c` CNmClip) decode via
+  `s2_animation_from_ag2_clip`: per-track quantized translation/scale
+  ranges, static-track constants, and smallest-three quaternion
+  reconstruction (ValveResourceFormat layout). Tracks map to skeleton
+  bones by order (as in VRF's ClipAnimation); the caller supplies the
+  matching model. Additive AG2 clips compose with delta scales
+  authored around zero. Agent models pose correctly with matching
+  character clips.
 - Limitations: flex (morph) and user/material channels are skipped;
-  root motion is not applied; auto layers and IK locks are not
-  evaluated; the newer AnimGraph2 clip format (`vnmclip_c` CNmClip)
-  is not yet decoded.
+  root motion and float curves are not applied; auto layers and IK
+  locks are not evaluated; secondary animations are ignored.
 
 ## Maps
 

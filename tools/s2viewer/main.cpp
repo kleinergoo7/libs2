@@ -482,6 +482,7 @@ int main(int argc, char** argv)
     float pose0 = 0.0f;
     float pose1 = 0.0f;
     bool sequence_requested = false;
+    std::string ag2_path;
     std::string map_name;
     int64_t map_limit = -1;
 
@@ -510,6 +511,8 @@ int main(int argc, char** argv)
             pose0 = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--pose1" && i + 1 < argc) {
             pose1 = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--ag2" && i + 1 < argc) {
+            ag2_path = argv[++i];
         } else if (arg == "--map" && i + 1 < argc) {
             map_name = argv[++i];
         } else if (arg == "--map-limit" && i + 1 < argc) {
@@ -835,9 +838,12 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
     bool clip_sampled = false;
-    if ((clip_requested || sequence_requested) && model != nullptr) {
+    if ((clip_requested || sequence_requested || !ag2_path.empty()) && model != nullptr) {
         s2_animation* animation = nullptr;
-        if (s2_animation_from_model(model, &animation, &error) == S2_OK) {
+        const s2_result animation_result =
+            !ag2_path.empty() ? s2_animation_from_ag2_clip(source, ag2_path.c_str(), model, &animation, &error)
+                              : s2_animation_from_model(model, &animation, &error);
+        if (animation_result == S2_OK) {
             if (sequence_requested) {
                 size_t seq_index = static_cast<size_t>(-1);
                 for (size_t si = 0; si < s2_animation_sequence_count(animation); ++si) {

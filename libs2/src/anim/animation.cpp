@@ -367,8 +367,29 @@ struct FrameBlock {
     std::vector<int64_t> segments;
 };
 
+struct Ag2Track {
+    float translation_min[3] = {0, 0, 0};
+    float translation_length[3] = {0, 0, 0};
+    float scale_min = 1.0f;
+    float scale_length = 0.0f;
+    Quat constant_rotation = {0, 0, 0, 1};
+    bool rotation_static = true;
+    bool translation_static = true;
+    bool scale_static = true;
+};
+
+struct Ag2Clip {
+    std::vector<Ag2Track> tracks;
+    std::vector<uint8_t> pose_data;
+    std::vector<int32_t> offsets;
+    int32_t frame_count = 0;
+    float duration = 0.0f;
+    bool additive = false;
+};
+
 struct Clip {
     std::string name;
+    int64_t ag2_index = -1; // >=0: AnimGraph2 clip instead of legacy segments
     float fps = 0.0f;
     int32_t frame_count = 0;
     bool looping = false;
@@ -597,6 +618,7 @@ struct s2_animation {
     std::vector<BoneBind> bones;
     std::vector<Segment> segments;
     std::vector<Clip> clips;
+    std::vector<Ag2Clip> ag2_clips;
     std::vector<Sequence> sequences;
     std::vector<BoneMask> bone_masks;
 };
@@ -684,7 +706,127 @@ Attribute channel_attribute(s2_kv3* document, const s2_kv3_value& channel)
 
 } // namespace
 
+Ag2Clip parse_ag2_clip(s2_kv3* document, const s2_kv3_value& root)
+{
+    Ag2Clip ag2;
+    if (const auto value = kv_get(document, root, "m_nNumFrames")) {
+        ag2.frame_count = static_cast<int32_t>(kv_int(*value));
+    }
+    if (const auto value = kv_get(document, root, "m_flDuration")) {
+        ag2.duration = kv_float(*value);
+    }
+    if (const auto value = kv_get(document, root, "m_bIsAdditive")) {
+        ag2.additive = kv_bool(*value);
+    }
+    if (const auto value = kv_get(document, root, "m_compressedPoseData")) {
+        ag2.pose_data = kv_blob(document, *value);
+    }
+    for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_compressedPoseOffsets"))) {
+        ag2.offsets.push_back(static_cast<int32_t>(kv_int(item)));
+    }
+    const auto read_range = [&](const s2_kv3_value& object, const char* key, float& start, float& length) {
+        if (const auto range = kv_get(document, object, key)) {
+            if (const auto v = kv_get(document, *range, "m_flRangeStart")) start = kv_float(*v);
+            if (const auto v = kv_get(document, *range, "m_flRangeLength")) length = kv_float(*v);
+        }
+    };
+    for (s2_kv3_value setting : kv_array(document, kv_get(document, root, "m_trackCompressionSettings"))) {
+        Ag2Track track;
+        read_range(setting, "m_translationRangeX", track.translation_min[0], track.translation_length[0]);
+        read_range(setting, "m_translationRangeY", track.translation_min[1], track.translation_length[1]);
+        read_range(setting, "m_translationRangeZ", track.translation_min[2], track.translation_length[2]);
+        read_range(setting, "m_scaleRange", track.scale_min, track.scale_length);
+        if (const auto rotation = kv_get(document, setting, "m_constantRotation")) {
+            const auto components = [&] {
+                std::vector<float> values;
+                for (s2_kv3_value item : kv_array(document, rotation)) {
+                    values.push_back(kv_float(item));
+                }
+                return values;
+            }();
+            for (size_t c = 0; c < components.size() && c < 4; ++c) {
+                track.constant_rotation[c] = components[c];
+            }
+        }
+        if (const auto v = kv_get(document, setting, "m_bIsRotationStatic")) track.rotation_static = kv_bool(*v);
+        if (const auto v = kv_get(document, setting, "m_bIsTranslationStatic")) track.translation_static = kv_bool(*v);
+        if (const auto v = kv_get(document, setting, "m_bIsScaleStatic")) track.scale_static = kv_bool(*v);
+        ag2.tracks.push_back(track);
+    }
+    return ag2;
+}
+
 extern "C" {
+
+
+
+
+s2_result s2_animation_from_ag2_clip(s2_asset_source* source, const char* clip_path, const s2_model* model,
+                                     s2_animation** out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        if (source == nullptr || clip_path == nullptr || model == nullptr || out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "from_ag2_clip requires a source, path, model, and output");
+        }
+        *out = nullptr;
+        s2_buffer buffer{};
+        if (s2_asset_source_read(source, clip_path, &buffer, error) != S2_OK) {
+            s2::fail(error->code, std::string("cannot read AnimGraph2 clip: ") + error->message);
+        }
+        s2_resource* resource = nullptr;
+        const s2_result result = s2_resource_from_memory(buffer.data, buffer.size, clip_path, &resource, error);
+        s2_buffer_free(&buffer);
+        if (result != S2_OK) {
+            s2::fail(result, std::string("cannot parse AnimGraph2 clip: ") + error->message);
+        }
+        struct ResourceGuard {
+            s2_resource* resource;
+            ~ResourceGuard() { s2_resource_release(resource); }
+        } resource_guard{resource};
+
+        auto animation = std::make_unique<s2_animation>();
+        animation->model = const_cast<s2_model*>(model);
+        animation->bones = snapshot_bones(model);
+
+        KvDocument clip_doc;
+        if (s2_resource_data_kv3(resource, &clip_doc.document, error) != S2_OK) {
+            s2::fail_parse("AnimGraph2 clip DATA is not KV3");
+        }
+        Ag2Clip ag2 = parse_ag2_clip(clip_doc.document, kv_root(clip_doc.document));
+        if (ag2.offsets.size() != static_cast<size_t>(std::max<int32_t>(ag2.frame_count, 0))) {
+            s2::fail_parse("AnimGraph2 pose offsets do not match the frame count");
+        }
+
+        Clip clip;
+        clip.ag2_index = 0;
+        {
+            std::string path = clip_path;
+            const size_t slash = path.find_last_of("/\\");
+            if (slash != std::string::npos) {
+                path = path.substr(slash + 1);
+            }
+            const auto strip_suffix = [&](const char* suffix) {
+                const std::string value = suffix;
+                if (path.size() > value.size() && path.compare(path.size() - value.size(), value.size(), value) == 0) {
+                    path.resize(path.size() - value.size());
+                }
+            };
+            strip_suffix("_c");
+            strip_suffix(".vnmclip");
+            strip_suffix(".vnmclip_c");
+            clip.name = path;
+        }
+        clip.frame_count = ag2.frame_count;
+        clip.fps = ag2.frame_count > 1 && ag2.duration > 0.0f
+                       ? static_cast<float>(ag2.frame_count - 1) / ag2.duration
+                       : 1.0f;
+        clip.looping = true;
+        clip.additive = ag2.additive;
+        animation->ag2_clips.push_back(std::move(ag2));
+        animation->clips.push_back(std::move(clip));
+        *out = animation.release();
+    });
+}
 
 s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_error* error)
 {
@@ -1046,6 +1188,66 @@ s2_result s2_animation_clip_info(const s2_animation* animation, size_t index, co
 
 namespace {
 
+
+Quat decode_ag2_quaternion(const uint16_t words[3])
+{
+    constexpr float kMin = -0.70710677f;
+    constexpr float kMult = 1.4142135f / 32767.0f;
+    const float x = static_cast<float>(words[0] & 0x7FFF) * kMult + kMin;
+    const float y = static_cast<float>(words[1] & 0x7FFF) * kMult + kMin;
+    const float z = static_cast<float>(words[2]) * kMult + kMin;
+    float w = std::sqrt(std::max(0.0f, 1.0f - (x * x + y * y + z * z)));
+    const Quat values = {x, y, z, w};
+    static const int32_t kShuffles[4][4] = {{3, 0, 1, 2}, {0, 3, 1, 2}, {0, 1, 3, 2}, {0, 1, 2, 3}};
+    const int32_t largest = static_cast<int32_t>(((words[0] >> 14) & 0x2) | (words[1] >> 15));
+    Quat result{};
+    for (int i = 0; i < 4; ++i) {
+        result[static_cast<size_t>(i)] = values[static_cast<size_t>(kShuffles[largest][i])];
+    }
+    (void)w;
+    return result;
+}
+
+void decode_ag2_frame(const Ag2Clip& ag2, int32_t frame,
+                      std::vector<LocalBone>& bones)
+{
+    if (frame < 0 || static_cast<size_t>(frame) >= ag2.offsets.size()) {
+        s2::fail_bounds("AnimGraph2 frame index out of range");
+    }
+    const uint16_t* words = reinterpret_cast<const uint16_t*>(ag2.pose_data.data());
+    const size_t total_words = ag2.pose_data.size() / 2;
+    size_t cursor = static_cast<size_t>(ag2.offsets[static_cast<size_t>(frame)]);
+    auto take_word = [&]() -> uint16_t {
+        if (cursor >= total_words) {
+            s2::fail_bounds("AnimGraph2 pose data is truncated");
+        }
+        return words[cursor++];
+    };
+    const size_t track_count = std::min(ag2.tracks.size(), bones.size());
+    for (size_t i = 0; i < track_count; ++i) {
+        const Ag2Track& track = ag2.tracks[i];
+        LocalBone& bone = bones[i];
+        bone.position = {track.translation_min[0], track.translation_min[1], track.translation_min[2]};
+        bone.scale = track.scale_min;
+        bone.rotation = track.constant_rotation;
+        if (!track.rotation_static) {
+            const uint16_t quat_words[3] = {take_word(), take_word(), take_word()};
+            bone.rotation = decode_ag2_quaternion(quat_words);
+        }
+        if (!track.translation_static) {
+            for (int c = 0; c < 3; ++c) {
+                const float normalized = static_cast<float>(take_word()) / 65535.0f;
+                bone.position[static_cast<size_t>(c)] =
+                    normalized * track.translation_length[c] + track.translation_min[c];
+            }
+        }
+        if (!track.scale_static) {
+            const float normalized = static_cast<float>(take_word()) / 65535.0f;
+            bone.scale = normalized * track.scale_length + track.scale_min;
+        }
+    }
+}
+
 std::vector<LocalBone> decode_frame(const s2_animation* animation, const Clip& clip, int32_t frame, bool seed_identity)
 {
     std::vector<LocalBone> bones(animation->bones.size());
@@ -1057,6 +1259,10 @@ std::vector<LocalBone> decode_frame(const s2_animation* animation, const Clip& c
             bones[i].rotation = animation->bones[i].rotation;
             bones[i].scale = animation->bones[i].scale;
         }
+    }
+    if (clip.ag2_index >= 0) {
+        decode_ag2_frame(animation->ag2_clips[static_cast<size_t>(clip.ag2_index)], frame, bones);
+        return bones;
     }
     for (const FrameBlock& block : clip.blocks) {
         if (frame < block.start || frame > block.end) {
@@ -1121,7 +1327,10 @@ std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip
                                  bind.position[1] + sampled[i].position[1],
                                  bind.position[2] + sampled[i].position[2]};
             composed.rotation = quat_multiply(bind.rotation, sampled[i].rotation);
-            composed.scale = bind.scale + (sampled[i].scale - 1.0f);
+            // Legacy additive scales are authored around 1; AnimGraph2
+            // additive scales are authored around 0 (delta as-is).
+            composed.scale =
+                clip.ag2_index >= 0 ? bind.scale + sampled[i].scale : bind.scale + (sampled[i].scale - 1.0f);
             sampled[i] = composed;
         }
     }

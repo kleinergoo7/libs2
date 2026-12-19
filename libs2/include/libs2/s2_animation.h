@@ -7,6 +7,7 @@
 #ifndef LIBS2_S2_ANIMATION_H
 #define LIBS2_S2_ANIMATION_H
 
+#include <libs2/s2_asset_source.h>
 #include <libs2/s2_core.h>
 #include <libs2/s2_model.h>
 
@@ -20,6 +21,12 @@ typedef struct s2_animation s2_animation;
  * ANIM + AGRP decode key). Models without embedded animation yield an
  * empty set. The model is retained. */
 s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_error* error);
+
+/* Builds an animation set holding one AnimGraph2 (vnmclip_c) clip loaded
+ * from the asset source, posed on the given model's skeleton (tracks map
+ * to bones by order, as in ValveResourceFormat's ClipAnimation). */
+s2_result s2_animation_from_ag2_clip(s2_asset_source* source, const char* clip_path, const s2_model* model,
+                                     s2_animation** out, s2_error* error);
 
 void s2_animation_free(s2_animation* animation);
 
