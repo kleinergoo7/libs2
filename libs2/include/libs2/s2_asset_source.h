@@ -12,6 +12,7 @@
 #ifndef LIBS2_S2_ASSET_SOURCE_H
 #define LIBS2_S2_ASSET_SOURCE_H
 
+#include <libs2/s2_cache.h>
 #include <libs2/s2_core.h>
 
 #ifdef __cplusplus
@@ -29,6 +30,11 @@ s2_result s2_asset_source_open_directory(const char* directory_path, s2_asset_so
                                          s2_error* error);
 
 void s2_asset_source_free(s2_asset_source* source);
+
+/* Installs an optional read cache (retained by the source; NULL clears it).
+ * Resolved paths are the cache keys. Reads that miss populate the cache on
+ * a best-effort basis. Safe to call concurrently with reads. */
+s2_result s2_asset_source_set_cache(s2_asset_source* source, s2_cache* cache, s2_error* error);
 
 /* True when `path` resolves in the source. `path` may omit the trailing "_c"
  * of compiled resources. */

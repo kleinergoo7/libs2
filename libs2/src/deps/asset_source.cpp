@@ -29,7 +29,20 @@ struct Impl {
     s2_vpk* vpk = nullptr;      // owned, Vpk kind only
     std::string base_directory; // Directory kind only
 
-    ~Impl() { s2_vpk_close(vpk); }
+    mutable std::mutex cache_mutex;
+    s2_cache* cache = nullptr; // retained, guarded by cache_mutex
+
+    ~Impl()
+    {
+        s2_vpk_close(vpk);
+        s2_cache_free(cache);
+    }
+
+    [[nodiscard]] s2_cache* current_cache() const
+    {
+        std::lock_guard lock(cache_mutex);
+        return cache;
+    }
 };
 
 bool ends_with_compiled(const std::string& path)
@@ -121,7 +134,7 @@ s2_buffer read_directory_file(const Impl& impl, const std::string& resolved)
     return buffer;
 }
 
-s2_buffer impl_read(const Impl& impl, const std::string& resolved)
+s2_buffer backend_read(const Impl& impl, const std::string& resolved)
 {
     if (impl.kind == Impl::Kind::Directory) {
         return read_directory_file(impl, resolved);
@@ -133,6 +146,22 @@ s2_buffer impl_read(const Impl& impl, const std::string& resolved)
         s2::fail(result, error.message);
     }
     return buffer;
+}
+
+s2_buffer impl_read(const Impl& impl, const std::string& resolved)
+{
+    if (s2_cache* cache = impl.current_cache(); cache != nullptr) {
+        s2_buffer cached{};
+        s2_error cache_error{};
+        if (s2_cache_get(cache, resolved.c_str(), &cached, &cache_error) == S2_OK) {
+            return cached;
+        }
+        s2_buffer fresh = backend_read(impl, resolved);
+        s2_error put_error{};
+        (void)s2_cache_put(cache, resolved.c_str(), fresh.data, fresh.size, &put_error);
+        return fresh;
+    }
+    return backend_read(impl, resolved);
 }
 
 // Shared worker pool for asynchronous reads. Lives until process exit.
@@ -265,6 +294,21 @@ void s2_asset_source_free(s2_asset_source* source)
     delete source; // in-flight async reads hold their own Impl reference
 }
 
+s2_result s2_asset_source_set_cache(s2_asset_source* source, s2_cache* cache, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        s2_asset_source* handle = check_handle(source);
+        std::lock_guard lock(handle->impl->cache_mutex);
+        if (handle->impl->cache == cache) {
+            return;
+        }
+        s2_cache_retain(cache);
+        s2_cache* previous = handle->impl->cache;
+        handle->impl->cache = cache;
+        s2_cache_free(previous);
+    });
+}
+
 bool s2_asset_source_exists(const s2_asset_source* source, const char* path)
 {
     try {
@@ -329,7 +373,14 @@ s2_result s2_asset_source_read_async(const s2_asset_source* source, const char* 
                 result = S2_ERR_UNKNOWN;
                 buffer = s2_buffer{};
             }
-            callback(buffer, result, user);
+            try {
+                callback(buffer, result, user);
+            } catch (...) {
+                // A throwing callback must not kill the worker. Ownership
+                // is ambiguous here, so release the buffer conservatively:
+                // callbacks are documented as not throwing.
+                s2::free_buffer(&buffer);
+            }
         });
     });
 }

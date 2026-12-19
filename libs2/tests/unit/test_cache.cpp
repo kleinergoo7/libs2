@@ -109,6 +109,25 @@ TEST_CASE("cache rejects oversized entries and invalid arguments")
     CHECK(s2_cache_put(cache.cache, nullptr, big.data(), 1, &error) == S2_ERR_INVALID_ARGUMENT);
 }
 
+TEST_CASE("cache reference counting keeps it alive")
+{
+    CacheHandle cache;
+    s2_error error{};
+    REQUIRE(s2_cache_create(64, &cache.cache, &error) == S2_OK);
+
+    s2_cache_retain(cache.cache);
+    s2_cache_free(cache.cache); // one reference remains
+
+    const uint8_t byte = 7;
+    REQUIRE(s2_cache_put(cache.cache, "k", &byte, 1, &error) == S2_OK);
+    s2_buffer out{};
+    REQUIRE(s2_cache_get(cache.cache, "k", &out, &error) == S2_OK);
+    CHECK(out.size == 1);
+    CHECK(out.data[0] == 7);
+    s2_buffer_free(&out);
+    // CacheHandle releases the final reference.
+}
+
 TEST_CASE("cache is safe under concurrent access")
 {
     CacheHandle cache;

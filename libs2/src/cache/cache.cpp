@@ -3,6 +3,7 @@
 
 #include "core/core_internal.h"
 
+#include <atomic>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -32,6 +33,7 @@ struct CacheImpl {
 
 struct s2_cache {
     uint32_t magic = kMagic;
+    std::atomic<uint32_t> references{1};
     CacheImpl impl;
 };
 
@@ -83,13 +85,23 @@ s2_result s2_cache_create(size_t capacity_bytes, s2_cache** out, s2_error* error
     });
 }
 
+void s2_cache_retain(s2_cache* cache)
+{
+    if (cache == nullptr || cache->magic != kMagic) {
+        return;
+    }
+    cache->references.fetch_add(1, std::memory_order_relaxed);
+}
+
 void s2_cache_free(s2_cache* cache)
 {
     if (cache == nullptr || cache->magic != kMagic) {
         return;
     }
-    cache->magic = 0;
-    delete cache;
+    if (cache->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        cache->magic = 0;
+        delete cache;
+    }
 }
 
 s2_result s2_cache_put(s2_cache* cache, const char* key, const void* data, size_t size, s2_error* error)
@@ -102,20 +114,22 @@ s2_result s2_cache_put(s2_cache* cache, const char* key, const void* data, size_
         if (size > handle->impl.capacity_bytes) {
             s2::fail(S2_ERR_INVALID_ARGUMENT, "cache entry is larger than the cache capacity");
         }
+        std::vector<uint8_t> copy;
+        if (size > 0) {
+            copy.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+        }
         std::lock_guard lock(handle->impl.mutex);
         CacheImpl& impl = handle->impl;
 
         auto existing = impl.entries.find(key);
         if (existing != impl.entries.end()) {
-            impl.total_bytes -= existing->second.bytes.size();
-            existing->second.bytes.assign(static_cast<const uint8_t*>(data),
-                                          static_cast<const uint8_t*>(data) + size);
-            impl.total_bytes += size;
+            const size_t old_size = existing->second.bytes.size();
+            existing->second.bytes = std::move(copy);
+            impl.total_bytes = impl.total_bytes - old_size + size;
             touch(impl, existing);
         } else {
             Entry entry;
-            entry.bytes.assign(static_cast<const uint8_t*>(data),
-                               static_cast<const uint8_t*>(data) + size);
+            entry.bytes = std::move(copy);
             impl.lru.push_front(key);
             entry.lru_position = impl.lru.begin();
             impl.entries.emplace(key, std::move(entry));

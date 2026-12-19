@@ -1,5 +1,6 @@
 #include <doctest.h>
 #include <libs2/s2_asset_source.h>
+#include <libs2/s2_cache.h>
 #include <libs2/s2_core.h>
 
 #include "synthetic_vpk.h"
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -60,6 +62,16 @@ void async_callback(s2_buffer buffer, s2_result result, void* user)
     s2_buffer_free(&buffer);
     state->condition.notify_all();
 }
+
+void throwing_callback(s2_buffer /*buffer*/, s2_result /*result*/, void* /*user*/)
+{
+    throw std::runtime_error("callback failure");
+}
+
+struct CacheHandle {
+    s2_cache* cache = nullptr;
+    ~CacheHandle() { s2_cache_free(cache); }
+};
 
 bool wait_result(AsyncResult& state)
 {
@@ -177,9 +189,105 @@ TEST_CASE("asynchronous reads complete on the worker pool")
         CHECK(state.contents == "hello async");
     }
 
+    SUBCASE("throwing callback does not kill the worker pool")
+    {
+        REQUIRE(s2_asset_source_read_async(source.source, "plain/text.txt", throwing_callback, nullptr,
+                                           &error) == S2_OK);
+        AsyncResult state;
+        REQUIRE(s2_asset_source_read_async(source.source, "plain/text.txt", async_callback, &state,
+                                           &error) == S2_OK);
+        REQUIRE(wait_result(state));
+        CHECK(state.result == S2_OK);
+        CHECK(state.contents == "hello async");
+    }
+
     SUBCASE("null callback is rejected")
     {
         CHECK(s2_asset_source_read_async(source.source, "plain/text.txt", nullptr, nullptr, &error) ==
               S2_ERR_INVALID_ARGUMENT);
     }
+}
+
+TEST_CASE("asset source cache is populated by reads")
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_cache_wiring_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    write_loose(root, "cfg/cached.txt", "version-one");
+
+    SourceHandle source;
+    s2_error error{};
+    REQUIRE(s2_asset_source_open_directory(root.c_str(), &source.source, &error) == S2_OK);
+
+    CacheHandle cache;
+    REQUIRE(s2_cache_create(1024, &cache.cache, &error) == S2_OK);
+    REQUIRE(s2_asset_source_set_cache(source.source, cache.cache, &error) == S2_OK);
+
+    s2_buffer buffer{};
+    REQUIRE(s2_asset_source_read(source.source, "cfg/cached.txt", &buffer, &error) == S2_OK);
+    CHECK(as_string(buffer) == "version-one");
+    s2_buffer_free(&buffer);
+
+    // Rewriting the file must not change cached reads.
+    write_loose(root, "cfg/cached.txt", "version-two-is-longer");
+    REQUIRE(s2_asset_source_read(source.source, "cfg/cached.txt", &buffer, &error) == S2_OK);
+    CHECK(as_string(buffer) == "version-one");
+    s2_buffer_free(&buffer);
+
+    SUBCASE("clearing the cache reads fresh bytes")
+    {
+        REQUIRE(s2_asset_source_set_cache(source.source, nullptr, &error) == S2_OK);
+        REQUIRE(s2_asset_source_read(source.source, "cfg/cached.txt", &buffer, &error) == S2_OK);
+        CHECK(as_string(buffer) == "version-two-is-longer");
+        s2_buffer_free(&buffer);
+    }
+
+    SUBCASE("async reads populate the cache")
+    {
+        AsyncResult state;
+        REQUIRE(s2_asset_source_read_async(source.source, "cfg/cached.txt", async_callback, &state,
+                                           &error) == S2_OK);
+        REQUIRE(wait_result(state));
+        CHECK(state.result == S2_OK);
+        CHECK(state.contents == "version-one");
+    }
+
+    SUBCASE("cache survives releasing the caller reference")
+    {
+        // The source retained the cache; freeing our reference must be safe
+        // and reads keep working until the source itself is freed.
+        s2_cache* raw = cache.cache;
+        cache.cache = nullptr;
+        s2_cache_free(raw);
+        REQUIRE(s2_asset_source_read(source.source, "cfg/cached.txt", &buffer, &error) == S2_OK);
+        CHECK(as_string(buffer) == "version-one");
+        s2_buffer_free(&buffer);
+    }
+
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("asset source cache bypasses oversized entries")
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_cache_big_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const std::string big(128, 'x');
+    write_loose(root, "big.bin", big);
+
+    SourceHandle source;
+    s2_error error{};
+    REQUIRE(s2_asset_source_open_directory(root.c_str(), &source.source, &error) == S2_OK);
+
+    CacheHandle cache;
+    REQUIRE(s2_cache_create(16, &cache.cache, &error) == S2_OK);
+    REQUIRE(s2_asset_source_set_cache(source.source, cache.cache, &error) == S2_OK);
+
+    s2_buffer buffer{};
+    REQUIRE(s2_asset_source_read(source.source, "big.bin", &buffer, &error) == S2_OK);
+    CHECK(as_string(buffer) == big);
+    s2_buffer_free(&buffer);
+    CHECK(s2_cache_entry_count(cache.cache) == 0);
+
+    std::filesystem::remove_all(root);
 }

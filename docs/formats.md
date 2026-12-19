@@ -72,10 +72,15 @@ Everything below is verified against a real Counter-Strike 2 installation
 
 - Asset sources resolve logical paths (`materials/….vmat`) to compiled
   paths (`….vmat_c`) inside a VPK **or a loose directory tree**
-  (`s2_asset_source_open_directory`; `..` components are rejected).
+  (`s2_asset_source_open_directory`; `..` and absolute components are
+  rejected). Symlinks inside the tree are followed, so treat the directory
+  root as a trust boundary.
 - Runtime byte cache (`s2_cache`): LRU eviction by total bytes, thread-safe.
+  Install it on an asset source with `s2_asset_source_set_cache()`; resolved
+  paths are the keys and oversized entries bypass the cache.
 - Asynchronous reads (`s2_asset_source_read_async`) run on a shared worker
-  pool; completion callbacks own the returned buffer.
+  pool; completion callbacks own the returned buffer and must not throw
+  (a throwing callback is caught by the pool and its buffer released).
 - Not yet: full transitive closure API with cycle reporting.
 
 ## Maps / animation / sound
