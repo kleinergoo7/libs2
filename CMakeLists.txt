@@ -20,6 +20,8 @@ option(LIBS2_BUILD_TESTS "Build libs2 tests" ON)
 option(LIBS2_BUILD_TOOLS "Build libs2 command line tools" ON)
 option(LIBS2_BUILD_VIEWER "Build the standalone OpenGL viewer" ON)
 option(LIBS2_BUILD_FUZZERS "Build libFuzzer targets (Clang only)" OFF)
+option(LIBS2_BUILD_O3DE_ADAPTER "Build the O3DE engine adapter (requires O3DE_DIR)" OFF)
+set(O3DE_DIR "" CACHE PATH "Path to an O3DE engine tree (only for LIBS2_BUILD_O3DE_ADAPTER)")
 option(LIBS2_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LIBS2_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
@@ -47,6 +49,10 @@ if(LIBS2_BUILD_TESTS)
 endif()
 
 add_subdirectory(libs2)
+
+if(LIBS2_BUILD_O3DE_ADAPTER)
+    add_subdirectory(adapters/o3de)
+endif()
 
 if(LIBS2_BUILD_TOOLS)
     add_subdirectory(tools)

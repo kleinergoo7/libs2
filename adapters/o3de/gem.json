@@ -1,0 +1,30 @@
+{
+    "gem_name": "Libs2Adapter",
+    "version": "0.1.0",
+    "display_name": "libs2 Source 2 Loader",
+    "license": "MIT",
+    "license_url": "https://opensource.org/licenses/MIT",
+    "origin": "libs2 contributors",
+    "origin_url": "https://github.com/example/libs2",
+    "type": "Code",
+    "summary": "Engine adapter exposing libs2 Source 2 asset loading (VPK, KV3, models, textures, maps, animation) to O3DE.",
+    "canonical_tags": [
+        "Gem"
+    ],
+    "user_tags": [
+        "Libs2Adapter"
+    ],
+    "platforms": [
+        "linux"
+    ],
+    "icon_path": "",
+    "requirements": "Built with the libs2 sources (see ../README.md) and an O3DE engine tree pointed to by O3DE_DIR.",
+    "documentation_url": "",
+    "dependencies": [
+    ],
+    "repo_uri": "",
+    "compatible_engines": [
+    ],
+    "engine_api_dependencies": [
+    ]
+}

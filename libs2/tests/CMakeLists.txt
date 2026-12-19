@@ -27,6 +27,11 @@ target_include_directories(libs2_tests SYSTEM PRIVATE "${LIBS2_THIRD_PARTY_DIR}"
 target_link_libraries(libs2_tests PRIVATE libs2)
 libs2_set_warnings(libs2_tests)
 
+if(LIBS2_BUILD_O3DE_ADAPTER)
+    target_sources(libs2_tests PRIVATE unit/test_o3de_adapter.cpp)
+    target_link_libraries(libs2_tests PRIVATE libs2_o3de_adapter)
+endif()
+
 add_test(NAME libs2_tests COMMAND libs2_tests)
 
 if(LIBS2_BUILD_FUZZERS)
