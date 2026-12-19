@@ -1482,18 +1482,34 @@ int main(int argc, char** argv)
             break;
         case MotionNotify:
             if (dragging) {
-                if (std::abs(event.xmotion.x - press_x) + std::abs(event.xmotion.y - press_y) > 4) {
-                    moved_since_press = true;
+                const auto apply_motion = [&](const XMotionEvent& motion) {
+                    if (std::abs(motion.x - press_x) + std::abs(motion.y - press_y) > 4) {
+                        moved_since_press = true;
+                    }
+                    if (camera.mode() == Camera::Mode::Fly) {
+                        camera.fly_look(static_cast<float>(motion.x - last_x),
+                                        static_cast<float>(motion.y - last_y));
+                    } else {
+                        camera.orbit_drag(static_cast<float>(motion.x - last_x),
+                                          static_cast<float>(motion.y - last_y));
+                    }
+                    last_x = motion.x;
+                    last_y = motion.y;
+                };
+                apply_motion(event.xmotion);
+                // Coalesce queued motion events: a swap per event caps
+                // consumption at the refresh rate, so a fast drag builds a
+                // backlog and the view trails the cursor. Apply every queued
+                // delta, then draw one frame.
+                while (XPending(display) > 0) {
+                    XEvent next;
+                    XPeekEvent(display, &next);
+                    if (next.type != MotionNotify) {
+                        break;
+                    }
+                    XNextEvent(display, &next);
+                    apply_motion(next.xmotion);
                 }
-                if (camera.mode() == Camera::Mode::Fly) {
-                    camera.fly_look(static_cast<float>(event.xmotion.x - last_x),
-                                    static_cast<float>(event.xmotion.y - last_y));
-                } else {
-                    camera.orbit_drag(static_cast<float>(event.xmotion.x - last_x),
-                                      static_cast<float>(event.xmotion.y - last_y));
-                }
-                last_x = event.xmotion.x;
-                last_y = event.xmotion.y;
                 render_frame();
             }
             break;
