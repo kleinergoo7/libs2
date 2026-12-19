@@ -557,35 +557,43 @@ int main(int argc, char** argv)
         }
         texture_sources = {map_source, source};
         texture_mip = 3;
-        const size_t total_meshes = s2_map_mesh_count(map);
-        std::printf("map '%s': %zu instances, %zu entities, %zu meshes\n", map_name.c_str(),
-                    s2_map_instance_count(map), s2_map_entity_count(map), total_meshes);
-        for (size_t i = 0; i < total_meshes; ++i) {
-            s2_mesh_view view{};
-            uint32_t instance_index = 0;
-            if (s2_map_mesh_at(map, i, &view, &instance_index, &error) != S2_OK) {
-                continue;
-            }
-            if (map_limit >= 0 && static_cast<int64_t>(instance_index) >= map_limit) {
+        std::printf("map '%s': %zu instances, %zu entities\n", map_name.c_str(),
+                    s2_map_instance_count(map), s2_map_entity_count(map));
+        size_t mesh_base = 0;
+        for (size_t inst = 0; inst < s2_map_instance_count(map); ++inst) {
+            if (map_limit >= 0 && static_cast<int64_t>(inst) >= map_limit) {
                 break;
             }
-            const bool lod_ok = view.lod_mask == 0 || (view.lod_mask & 1ull) != 0;
-            if (!lod_ok) {
+            size_t instance_meshes = 0;
+            if (s2_map_instance_mesh_count(map, inst, &instance_meshes, &error) != S2_OK) {
+                std::fprintf(stderr, "instance %zu: %s\n", inst, error.message);
                 continue;
             }
             const char* instance_path = nullptr;
             float transform[12] = {};
-            s2_map_instance_at(map, instance_index, &instance_path, transform, &error);
+            s2_map_instance_at(map, inst, &instance_path, transform, &error);
             Mat4 instance_mat = identity();
             for (int row = 0; row < 3; ++row) {
                 for (int col = 0; col < 4; ++col) {
                     instance_mat[static_cast<size_t>(col * 4 + row)] = transform[row * 4 + col];
                 }
             }
-            PreparedMesh item;
-            item.view = view;
-            item.matrix = multiply(source_to_y_up(), instance_mat);
-            prepared.push_back(item);
+            for (size_t j = 0; j < instance_meshes; ++j) {
+                s2_mesh_view view{};
+                uint32_t instance_index = 0;
+                if (s2_map_mesh_at(map, mesh_base + j, &view, &instance_index, &error) != S2_OK) {
+                    continue;
+                }
+                const bool lod_ok = view.lod_mask == 0 || (view.lod_mask & 1ull) != 0;
+                if (!lod_ok) {
+                    continue;
+                }
+                PreparedMesh item;
+                item.view = view;
+                item.matrix = multiply(source_to_y_up(), instance_mat);
+                prepared.push_back(item);
+            }
+            mesh_base += instance_meshes;
         }
         std::printf("rendering %zu map meshes\n", prepared.size());
     } else {

@@ -166,6 +166,9 @@ struct s2_map {
         std::string model_path;
         std::array<float, 12> transform{};
         s2_model* model = nullptr;
+        bool load_attempted = false;
+        s2_result load_error_code = S2_OK;
+        std::string load_error_message;
     };
     std::vector<Instance> instances;
 
@@ -181,6 +184,7 @@ struct s2_map {
     float bounds_min[3] = {0, 0, 0};
     float bounds_max[3] = {0, 0, 0};
     bool has_bounds = false;
+    bool entity_lump_found = false;
 
     ~s2_map()
     {
@@ -201,6 +205,32 @@ s2_map* check_handle(const s2_map* map)
     return const_cast<s2_map*>(map);
 }
 
+void ensure_instance_loaded(s2_map* handle, size_t index)
+{
+    s2_map::Instance& instance = handle->instances[index];
+    if (instance.model != nullptr) {
+        return;
+    }
+    if (instance.load_attempted) {
+        s2::fail(instance.load_error_code, instance.load_error_message);
+    }
+    instance.load_attempted = true;
+    try {
+        s2_resource* model_resource = load_resource(handle->source, instance.model_path);
+        s2_error model_error{};
+        const s2_result result = s2_model_from_resource(model_resource, &instance.model, &model_error);
+        s2_resource_release(model_resource);
+        if (result != S2_OK) {
+            s2::fail(result, std::string("cannot parse instance model '") + instance.model_path +
+                                 "': " + model_error.message);
+        }
+    } catch (const s2::Error& caught) {
+        instance.load_error_code = caught.code();
+        instance.load_error_message = caught.what();
+        throw;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -216,8 +246,23 @@ s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** 
         map->source = source;
         s2_asset_source_retain(source);
 
+        s2_resource* world_resource = load_resource(source, world_path);
+        struct WorldResourceGuard {
+            s2_resource* resource;
+            ~WorldResourceGuard() { s2_resource_release(resource); }
+        } world_resource_guard{world_resource};
         KvDocument world_doc;
-        const s2_kv3_value world_root = load_resource_kv3(source, world_path, world_doc);
+        if (s2_resource_data_kv3(world_resource, &world_doc.document, error) != S2_OK) {
+            s2::fail(error->code, std::string("world resource DATA is not KV3: ") + error->message);
+        }
+        const s2_kv3_value world_root = [&] {
+            s2_kv3_value root{};
+            s2_error root_error{};
+            if (s2_kv3_root(world_doc.document, &root, &root_error) != S2_OK) {
+                s2::fail_parse("cannot read world resource root");
+            }
+            return root;
+        }();
         s2_kv3* world = world_doc.document;
 
         // World nodes -> vwnod resources.
@@ -262,14 +307,9 @@ s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** 
             }
         }
 
-        // Entities: locate the .vents resource through the world RERL list.
+        // Entities: every .vents reference in the world RERL list.
         {
-            s2_resource* world_resource = load_resource(source, world_path);
-            struct ResourceGuard {
-                s2_resource* resource;
-                ~ResourceGuard() { s2_resource_release(resource); }
-            } guard{world_resource};
-            std::string vents_path;
+            std::vector<std::string> vents_paths;
             for (size_t i = 0; i < s2_resource_external_ref_count(world_resource); ++i) {
                 s2_external_ref reference{};
                 if (s2_resource_external_ref_at(world_resource, i, &reference, error) != S2_OK) {
@@ -277,11 +317,11 @@ s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** 
                 }
                 const std::string name = reference.name != nullptr ? reference.name : "";
                 if (name.ends_with(".vents")) {
-                    vents_path = name;
-                    break;
+                    vents_paths.push_back(name);
                 }
             }
-            if (!vents_path.empty()) {
+            map->entity_lump_found = !vents_paths.empty();
+            for (const std::string& vents_path : vents_paths) {
                 KvDocument vents_doc;
                 const s2_kv3_value vents_root = load_resource_kv3(source, vents_path, vents_doc);
                 s2_kv3* vents = vents_doc.document;
@@ -314,19 +354,6 @@ s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** 
             }
         }
 
-        // Load instance models (buffers decode lazily per mesh).
-        for (s2_map::Instance& instance : map->instances) {
-            s2_resource* model_resource = load_resource(source, instance.model_path);
-            s2_error model_error{};
-            const s2_result result =
-                s2_model_from_resource(model_resource, &instance.model, &model_error);
-            s2_resource_release(model_resource);
-            if (result != S2_OK) {
-                s2::fail(result, "cannot parse instance model '" + instance.model_path + "': " +
-                                    model_error.message);
-            }
-        }
-
         *out = map.release();
     });
 }
@@ -346,6 +373,9 @@ s2_result s2_map_bounds(const s2_map* map, float min_out[3], float max_out[3], s
         const s2_map* handle = check_handle(map);
         if (min_out == nullptr || max_out == nullptr) {
             s2::fail(S2_ERR_INVALID_ARGUMENT, "map bounds requires output arrays");
+        }
+        if (!handle->has_bounds) {
+            s2::fail(S2_ERR_NOT_FOUND, "world declares no node bounds");
         }
         for (int c = 0; c < 3; ++c) {
             min_out[c] = handle->bounds_min[c];
@@ -383,10 +413,15 @@ s2_result s2_map_instance_at(const s2_map* map, size_t index, const char** model
 size_t s2_map_mesh_count(const s2_map* map)
 {
     try {
-        const s2_map* handle = check_handle(map);
+        s2_map* handle = check_handle(map);
         size_t total = 0;
-        for (const auto& instance : handle->instances) {
-            total += s2_model_mesh_count(instance.model);
+        for (size_t i = 0; i < handle->instances.size(); ++i) {
+            try {
+                ensure_instance_loaded(handle, i);
+                total += s2_model_mesh_count(handle->instances[i].model);
+            } catch (...) {
+                // Failed instances contribute zero meshes.
+            }
         }
         return total;
     } catch (...) {
@@ -394,16 +429,36 @@ size_t s2_map_mesh_count(const s2_map* map)
     }
 }
 
+s2_result s2_map_instance_mesh_count(const s2_map* map, size_t instance, size_t* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        s2_map* handle = check_handle(map);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "instance mesh count requires an output value");
+        }
+        if (instance >= handle->instances.size()) {
+            s2::fail(S2_ERR_BOUNDS, "map instance index out of range");
+        }
+        ensure_instance_loaded(handle, instance);
+        *out = s2_model_mesh_count(handle->instances[instance].model);
+    });
+}
+
 s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uint32_t* instance_index,
                          s2_error* error)
 {
     return s2::guard(error, [&] {
-        const s2_map* handle = check_handle(map);
+        s2_map* handle = check_handle(map);
         if (out == nullptr || instance_index == nullptr) {
             s2::fail(S2_ERR_INVALID_ARGUMENT, "map mesh access requires output view and instance index");
         }
         size_t remaining = index;
         for (size_t i = 0; i < handle->instances.size(); ++i) {
+            try {
+                ensure_instance_loaded(handle, i);
+            } catch (...) {
+                continue; // failed instances are skipped in the flattened space
+            }
             const size_t count = s2_model_mesh_count(handle->instances[i].model);
             if (remaining < count) {
                 *instance_index = static_cast<uint32_t>(i);
@@ -413,6 +468,15 @@ s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uin
         }
         s2::fail(S2_ERR_BOUNDS, "map mesh index out of range");
     });
+}
+
+bool s2_map_entity_lump_found(const s2_map* map)
+{
+    try {
+        return check_handle(map)->entity_lump_found;
+    } catch (...) {
+        return false;
+    }
 }
 
 size_t s2_map_entity_count(const s2_map* map)

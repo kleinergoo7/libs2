@@ -155,6 +155,27 @@ const char* kModelMdat = R"KV3({
     ]
 })KV3";
 
+std::vector<uint8_t> make_rerl2(const std::string& first, const std::string& second)
+{
+    std::vector<uint8_t> rer;
+    append_u32(rer, 8);
+    append_u32(rer, 2);
+    append_u64(rer, 0xABCDE);
+    append_u32(rer, 24); // strings start at 40; field at 16
+    append_u32(rer, 0);
+    append_u64(rer, 0x12345);
+    append_u32(rer, static_cast<uint32_t>(40 + first.size() + 1 - 32));
+    append_u32(rer, 0);
+    rer.insert(rer.end(), first.begin(), first.end());
+    rer.push_back(0);
+    rer.insert(rer.end(), second.begin(), second.end());
+    rer.push_back(0);
+    while (rer.size() % 4 != 0) {
+        rer.push_back(0);
+    }
+    return rer;
+}
+
 void write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
 {
     std::filesystem::create_directories(path.parent_path());
@@ -193,6 +214,10 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
             {
                 m_renderableModel = "maps/test/instance.vmdl"
                 m_vTransform = [[1, 0, 0, 5], [0, 1, 0, 0], [0, 0, 1, 0]]
+            },
+            {
+                m_renderableModel = "maps/test/missing.vmdl"
+                m_vTransform = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
             }
         ]
     })KV3";
@@ -211,9 +236,16 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
 
     write_file(root / "maps/test/world.vwrld_c",
                make_resource({
-                   {S2_BLOCK_RERL, make_rerl("maps/test/entities/default_ents.vents")},
+                   {S2_BLOCK_RERL,
+                    make_rerl2("maps/test/entities/default_ents.vents",
+                               "maps/test/entities/extra_ents.vents")},
                    {S2_BLOCK_DATA, text_bytes(world_kv.c_str())},
                }));
+    write_file(root / "maps/test/entities/extra_ents.vents_c",
+               make_resource({{S2_BLOCK_DATA,
+                               text_bytes("{ m_entityKeyValues = [ { m_connections = [] "
+                                          "keyValues3Data = { values = { classname = \"light\" "
+                                          "origin = [4, 5, 6] angles = [0, 0, 0] } } } ] }")}}));
     write_file(root / "maps/test/nodes/n0.vwnod_c",
                make_resource({{S2_BLOCK_DATA, text_bytes(node_kv.c_str())}}));
     write_file(root / "maps/test/entities/default_ents.vents_c",
@@ -240,7 +272,15 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
     CHECK(bounds_max[0] == doctest::Approx(10.0f));
     CHECK(bounds_max[2] == doctest::Approx(10.0f));
 
-    REQUIRE(s2_map_instance_count(map.map) == 1);
+    REQUIRE(s2_map_instance_count(map.map) == 2);
+    CHECK(s2_map_entity_lump_found(map.map));
+
+    // The second instance's model does not exist: loading is reported
+    // per-instance instead of failing the whole map.
+    size_t instance_meshes = 99;
+    REQUIRE(s2_map_instance_mesh_count(map.map, 0, &instance_meshes, &error) == S2_OK);
+    CHECK(instance_meshes == 1);
+    CHECK(s2_map_instance_mesh_count(map.map, 1, &instance_meshes, &error) == S2_ERR_NOT_FOUND);
     const char* model_path = nullptr;
     float transform[12] = {};
     REQUIRE(s2_map_instance_at(map.map, 0, &model_path, transform, &error) == S2_OK);
@@ -258,7 +298,7 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
     CHECK(mesh.positions != nullptr);
     CHECK(mesh.positions[0] == doctest::Approx(0.0f));
 
-    REQUIRE(s2_map_entity_count(map.map) == 2);
+    REQUIRE(s2_map_entity_count(map.map) == 3);
     s2_entity_view entity{};
     REQUIRE(s2_map_entity_at(map.map, 0, &entity, &error) == S2_OK);
     REQUIRE(entity.classname != nullptr);
@@ -276,7 +316,38 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
     CHECK(entity.connection_count == 1);
     CHECK(std::string(entity.targetname).empty());
 
+    REQUIRE(s2_map_entity_at(map.map, 2, &entity, &error) == S2_OK);
+    CHECK(std::string(entity.classname) == "light");
+    CHECK(entity.origin[0] == doctest::Approx(4.0f));
+
     CHECK(s2_map_entity_at(map.map, 5, &entity, &error) == S2_ERR_BOUNDS);
+
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("empty synthetic world reports missing bounds")
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_map_empty_test";
+    std::filesystem::remove_all(root);
+    write_file(root / "maps/empty/world.vwrld_c",
+               make_resource({
+                   {S2_BLOCK_RERL, make_rerl("maps/empty/entities/default_ents.vents")},
+                   {S2_BLOCK_DATA, text_bytes("{ m_worldNodes = [] }")},
+               }));
+    write_file(root / "maps/empty/entities/default_ents.vents_c",
+               make_resource({{S2_BLOCK_DATA, text_bytes("{ m_entityKeyValues = [] }")}}));
+
+    SourceHandle source;
+    s2_error error{};
+    REQUIRE(s2_asset_source_open_directory(root.c_str(), &source.source, &error) == S2_OK);
+    MapHandle map;
+    REQUIRE(s2_map_open(source.source, "maps/empty/world.vwrld", &map.map, &error) == S2_OK);
+    CHECK(s2_map_entity_lump_found(map.map));
+    CHECK(s2_map_entity_count(map.map) == 0);
+    CHECK(s2_map_instance_count(map.map) == 0);
+    float bounds_min[3] = {};
+    float bounds_max[3] = {};
+    CHECK(s2_map_bounds(map.map, bounds_min, bounds_max, &error) == S2_ERR_NOT_FOUND);
 
     std::filesystem::remove_all(root);
 }

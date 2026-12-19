@@ -33,8 +33,13 @@ size_t s2_map_instance_count(const s2_map* map);
 s2_result s2_map_instance_at(const s2_map* map, size_t index, const char** model_path,
                              float transform_out[12], s2_error* error);
 
+/* Mesh count of one instance, loading its model on demand. Instances
+ * whose models fail to load report the stored load error here. */
+s2_result s2_map_instance_mesh_count(const s2_map* map, size_t instance, size_t* out, s2_error* error);
+
 /* Draw-call meshes flattened across all instances, decoded like model
- * meshes. `instance_index` receives the owning instance. */
+ * meshes. `instance_index` receives the owning instance. Instances whose
+ * models fail to load contribute zero meshes. */
 size_t s2_map_mesh_count(const s2_map* map);
 s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uint32_t* instance_index,
                          s2_error* error);
@@ -48,6 +53,7 @@ typedef struct s2_entity_view {
     uint32_t connection_count;
 } s2_entity_view;
 
+bool s2_map_entity_lump_found(const s2_map* map);
 size_t s2_map_entity_count(const s2_map* map);
 s2_result s2_map_entity_at(const s2_map* map, size_t index, s2_entity_view* out, s2_error* error);
 
