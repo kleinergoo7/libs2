@@ -171,6 +171,12 @@ const char* kDecodeKey = R"KV3({
                 m_szVariableName = "Scale"
                 m_szElementNameArray = ["child"]
                 m_nElementIndexArray = [0]
+            },
+            {
+                m_szChannelClass = "MorphChannel"
+                m_szVariableName = "data"
+                m_szElementNameArray = ["ctl_a"]
+                m_nElementIndexArray = [0]
             }
         ]
     }
@@ -226,9 +232,14 @@ std::string make_anim_text()
         append_f32(position2_payload, 0.0f);
         append_f32(position2_payload, 0.0f);
     }
+    std::vector<uint8_t> morph_payload;
+    for (float v : {0.25f, 0.5f, 0.75f}) {
+        append_f32(morph_payload, v);
+    }
     const std::string position_container = blob_literal(make_segment(0, {0}, position_payload));
     const std::string position2_container = blob_literal(make_segment(0, {0}, position2_payload));
     const std::string scale_container = blob_literal(make_segment(1, {0}, scale_payload));
+    const std::string morph_container = blob_literal(make_segment(1, {0}, morph_payload));
     return std::string(R"KV3({
         m_animArray = [
             {
@@ -238,7 +249,7 @@ std::string make_anim_text()
                 m_pData = {
                     m_nFrames = 3
                     m_frameblockArray = [
-                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1] }
+                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1, 3] }
                     ]
                 }
             },
@@ -264,7 +275,9 @@ std::string make_anim_text()
             { m_nLocalChannel = 1 m_container = )KV3") +
            scale_container + R"KV3( },
             { m_nLocalChannel = 0 m_container = )KV3" +
-           position2_container + R"KV3( }
+           position2_container + R"KV3( },
+            { m_nLocalChannel = 2 m_container = )KV3" +
+           morph_container + R"KV3( }
         ]
     })KV3";
 }
@@ -491,6 +504,26 @@ TEST_CASE("synthetic animation samples position and scale channels")
     AnimationHandle animation;
     REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
     REQUIRE(s2_animation_clip_count(animation.animation) == 2);
+
+    {
+        struct MorphCapture {
+            std::vector<std::pair<std::string, float>> values;
+        } capture;
+        const auto callback = [](const char* name, float value, void* user) {
+            static_cast<MorphCapture*>(user)->values.emplace_back(name != nullptr ? name : "", value);
+        };
+        REQUIRE(s2_animation_sample_morph_values(animation.animation, 0, 0.0f, callback, &capture,
+                                                 &error) == S2_OK);
+        REQUIRE(capture.values.size() == 1);
+        CHECK(capture.values[0].first == "ctl_a");
+        CHECK(capture.values[0].second == doctest::Approx(0.25f));
+
+        capture.values.clear();
+        REQUIRE(s2_animation_sample_morph_values(animation.animation, 0, 0.25f, callback, &capture,
+                                                 &error) == S2_OK);
+        REQUIRE(capture.values.size() == 1);
+        CHECK(capture.values[0].second == doctest::Approx(0.375f)); // halfway 0.25 -> 0.5
+    }
     CHECK(s2_animation_bone_count(animation.animation) == 2);
 
     const char* name = nullptr;

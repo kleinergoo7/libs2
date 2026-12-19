@@ -73,6 +73,13 @@ s2_result s2_animation_root_motion_delta(const s2_animation* animation, size_t c
                                          float from_time, float to_time, float out_position[3],
                                          float out_rotation[4], s2_error* error);
 
+/* Flex/morph channel values written by a clip at `time`: one callback per
+ * named element (element names come from the AGRP decode key). */
+typedef void (*s2_animation_morph_value_callback)(const char* element_name, float value, void* user);
+s2_result s2_animation_sample_morph_values(const s2_animation* animation, size_t clip_index, float time,
+                                           s2_animation_morph_value_callback callback, void* user,
+                                           s2_error* error);
+
 /* Samples a sequence: blends its referenced clips by fetch weights at the
  * given pose parameters, then applies its bone mask over the bind pose. */
 s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t index, float time, float pose0,

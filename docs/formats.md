@@ -132,9 +132,11 @@ Everything below is verified against a real Counter-Strike 2 installation
   matching model. Additive AG2 clips compose with delta scales
   authored around zero. Agent models pose correctly with matching
   character clips.
-- Limitations: flex (morph) channels in animation segments are
-  materialized only through the morph module's rules API, not sampled
-  into poses; user/material channels are skipped;
+- Morph channel values written by clips are sampled with
+  `s2_animation_sample_morph_values` (element names from the AGRP
+  decode key, interpolated between frames) and can be fed to the morph
+  module's rule evaluation; they are not applied to poses automatically.
+- Limitations: user/material channels are skipped;
   float curves are not applied; auto layers and IK
   locks are not evaluated; secondary animations are ignored.
 

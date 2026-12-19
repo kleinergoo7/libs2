@@ -375,3 +375,57 @@ TEST_CASE("CS2 chicken walk clip carries root motion")
     MESSAGE("chick walk root motion: (" << position[0] << ", " << position[1] << ", " << position[2] << ")");
     CHECK(std::fabs(position[0]) > 1.0f);
 }
+
+TEST_CASE("CS2 FBI animation drives morph channels")
+{
+    const std::filesystem::path pak = cs2_root() / "game/csgo/pak01_dir.vpk";
+    if (!std::filesystem::exists(pak)) {
+        MESSAGE("CS2 not installed, skipping");
+        return;
+    }
+    VpkHandle vpk;
+    s2_error error{};
+    REQUIRE(s2_vpk_open(pak.c_str(), &vpk.vpk, &error) == S2_OK);
+    s2_buffer file{};
+    REQUIRE(s2_vpk_read_file(vpk.vpk, "agents/models/ctm_fbi/ctm_fbi.vmdl_c", &file, &error) == S2_OK);
+    ResourceHandle resource;
+    REQUIRE(s2_resource_from_memory(file.data, file.size, "fbi", &resource.resource, &error) == S2_OK);
+    s2_buffer_free(&file);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
+
+    struct Capture {
+        size_t count = 0;
+        std::string first_name;
+        float first_value = 0.0f;
+    } capture;
+    const auto callback = [](const char* name, float value, void* user) {
+        auto* state = static_cast<Capture*>(user);
+        if (state->count == 0) {
+            state->first_name = name != nullptr ? name : "";
+            state->first_value = value;
+        }
+        state->count++;
+    };
+
+    size_t total_values = 0;
+    const size_t clip_count = s2_animation_clip_count(animation.animation);
+    for (size_t clip = 0; clip < clip_count; ++clip) {
+        for (float time : {0.0f, 0.25f, 0.5f}) {
+            Capture local;
+            if (s2_animation_sample_morph_values(animation.animation, clip, time, callback, &local,
+                                                &error) == S2_OK) {
+                total_values += local.count;
+                if (local.count > 0 && capture.count == 0) {
+                    capture = local;
+                }
+            }
+        }
+    }
+    MESSAGE("FBI morph channel values across clips: " << total_values
+            << (capture.count > 0 ? ", first: " + capture.first_name + "=" + std::to_string(capture.first_value) : ""));
+    CHECK(total_values > 0);
+}

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -356,10 +357,13 @@ struct BoneBind {
 struct Channel {
     Attribute attribute = Attribute::Unknown;
     std::vector<int32_t> remap; // per bone: element index or -1 (bone channels only)
+    std::vector<std::string> element_names;
+    std::vector<int32_t> element_indices;
 };
 
 struct Segment {
     DecoderKind kind = DecoderKind::None;
+    std::vector<std::string> data_names; // morph channels: flex name per stored element
     Attribute attribute = Attribute::Unknown;
     std::vector<int32_t> wanted; // per entry: position in segment data
     std::vector<int32_t> remap;  // per entry: bone index
@@ -936,20 +940,23 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
                  kv_array(group_doc.document, kv_get(group_doc.document, *decode_key, "m_dataChannelArray"))) {
                 Channel channel;
                 channel.attribute = channel_attribute(group_doc.document, channel_value);
+                const auto names =
+                    kv_array(group_doc.document, kv_get(group_doc.document, channel_value, "m_szElementNameArray"));
+                const auto indices =
+                    kv_array(group_doc.document, kv_get(group_doc.document, channel_value, "m_nElementIndexArray"));
+                for (size_t i = 0; i < names.size() && i < indices.size(); ++i) {
+                    channel.element_names.push_back(kv_string(names[i]));
+                    channel.element_indices.push_back(static_cast<int32_t>(kv_int(indices[i])));
+                }
                 const bool bone_channel = channel.attribute == Attribute::Position ||
                                           channel.attribute == Attribute::Angle ||
                                           channel.attribute == Attribute::Scale;
                 if (bone_channel) {
                     channel.remap.assign(animation->bones.size(), -1);
-                    const auto names =
-                        kv_array(group_doc.document, kv_get(group_doc.document, channel_value, "m_szElementNameArray"));
-                    const auto indices =
-                        kv_array(group_doc.document, kv_get(group_doc.document, channel_value, "m_nElementIndexArray"));
-                    for (size_t i = 0; i < names.size() && i < indices.size(); ++i) {
-                        const auto it = bone_indices.find(lower_ascii(kv_string(names[i])));
+                    for (size_t i = 0; i < channel.element_names.size(); ++i) {
+                        const auto it = bone_indices.find(lower_ascii(channel.element_names[i]));
                         if (it != bone_indices.end()) {
-                            channel.remap[static_cast<size_t>(it->second)] =
-                                static_cast<int32_t>(kv_int(indices[i]));
+                            channel.remap[static_cast<size_t>(it->second)] = channel.element_indices[i];
                         }
                     }
                 }
@@ -1030,6 +1037,17 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
             }
             segment.enabled = segment.attribute == Attribute::Position ||
                               segment.attribute == Attribute::Angle || segment.attribute == Attribute::Scale;
+            if (segment.attribute == Attribute::Data) {
+                segment.data_names.resize(elements.size());
+                for (size_t position = 0; position < elements.size(); ++position) {
+                    for (size_t i = 0; i < channel.element_indices.size(); ++i) {
+                        if (channel.element_indices[i] == elements[position]) {
+                            segment.data_names[position] = channel.element_names[i];
+                            break;
+                        }
+                    }
+                }
+            }
             animation->segments.push_back(std::move(segment));
         }
 
@@ -1327,11 +1345,15 @@ std::vector<LocalBone> decode_frame(const s2_animation* animation, const Clip& c
     return bones;
 }
 
-std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip& clip, float time)
-{
+struct CycleSample {
     int32_t frame0 = 0;
     int32_t frame1 = 0;
     float frac = 0.0f;
+};
+
+CycleSample cycle_sample(const Clip& clip, float time)
+{
+    CycleSample sample;
     if (clip.frame_count > 1 && clip.fps > 0.0f) {
         const float duration = static_cast<float>(clip.frame_count - 1) / clip.fps;
         float t = time;
@@ -1344,15 +1366,24 @@ std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip
             t = std::clamp(t, 0.0f, duration);
         }
         const float position = t * clip.fps;
-        frame0 = static_cast<int32_t>(std::floor(position));
-        frac = position - static_cast<float>(frame0);
-        frame1 = std::min(frame0 + 1, clip.frame_count - 1);
-        if (frame0 >= clip.frame_count - 1) {
-            frame0 = clip.frame_count - 1;
-            frame1 = frame0;
-            frac = 0.0f;
+        sample.frame0 = static_cast<int32_t>(std::floor(position));
+        sample.frac = position - static_cast<float>(sample.frame0);
+        sample.frame1 = std::min(sample.frame0 + 1, clip.frame_count - 1);
+        if (sample.frame0 >= clip.frame_count - 1) {
+            sample.frame0 = clip.frame_count - 1;
+            sample.frame1 = sample.frame0;
+            sample.frac = 0.0f;
         }
     }
+    return sample;
+}
+
+std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip& clip, float time)
+{
+    const CycleSample timing = cycle_sample(clip, time);
+    const int32_t frame0 = timing.frame0;
+    const int32_t frame1 = timing.frame1;
+    const float frac = timing.frac;
 
     std::vector<LocalBone> sampled = decode_frame(handle, clip, frame0, clip.additive);
     if (frame1 != frame0 || frac > 0.0f) {
@@ -1383,6 +1414,89 @@ std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip
         }
     }
     return sampled;
+}
+
+// Reads the float-ish value of a decoder at `element` for one frame.
+bool decode_data_element(const Segment& segment, size_t frame, size_t position, float& out)
+{
+    const size_t element = position;
+    const size_t count = static_cast<size_t>(std::max<int32_t>(segment.element_count, 1));
+    const size_t frame_count = static_cast<size_t>(std::max(frame, size_t{0}));
+    switch (segment.kind) {
+    case DecoderKind::StaticFloat:
+        if ((element + 1) * 4 > segment.data.size()) return false;
+        out = read_float_at(segment.data.data(), element * 4);
+        return true;
+    case DecoderKind::FullFloat: {
+        const size_t idx = frame_count * count + element;
+        if ((idx + 1) * 4 > segment.data.size()) return false;
+        out = read_float_at(segment.data.data(), idx * 4);
+        return true;
+    }
+    case DecoderKind::StaticBool:
+        if (element >= segment.data.size()) return false;
+        out = segment.data[element] != 0 ? 1.0f : 0.0f;
+        return true;
+    case DecoderKind::FullBool: {
+        const size_t idx = frame_count * count + element;
+        if (idx >= segment.data.size()) return false;
+        out = segment.data[idx] != 0 ? 1.0f : 0.0f;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+void decode_data_frame(const s2_animation* handle, const Clip& clip, int32_t frame,
+                       std::map<std::string, float>& out)
+{
+    for (const FrameBlock& block : clip.blocks) {
+        if (frame < block.start || frame > block.end) {
+            continue;
+        }
+        for (int64_t segment_index : block.segments) {
+            if (segment_index < 0 || static_cast<size_t>(segment_index) >= handle->segments.size()) {
+                continue;
+            }
+            const Segment& segment = handle->segments[static_cast<size_t>(segment_index)];
+            if (segment.attribute != Attribute::Data) {
+                continue;
+            }
+            for (size_t position = 0; position < segment.data_names.size(); ++position) {
+                float value = 0.0f;
+                if (segment.data_names[position].empty()) {
+                    continue;
+                }
+                if (decode_data_element(segment, static_cast<size_t>(frame - block.start), position, value)) {
+                    out[segment.data_names[position]] = value;
+                }
+            }
+        }
+    }
+}
+
+std::map<std::string, float> sample_data_values(const s2_animation* handle, const Clip& clip, float time)
+{
+    const CycleSample timing = cycle_sample(clip, time);
+    std::map<std::string, float> first;
+    std::map<std::string, float> second;
+    decode_data_frame(handle, clip, timing.frame0, first);
+    if (timing.frame1 != timing.frame0 && timing.frac > 0.0f) {
+        decode_data_frame(handle, clip, timing.frame1, second);
+        for (auto& [key, value] : first) {
+            const auto it = second.find(key);
+            if (it != second.end()) {
+                value += timing.frac * (it->second - value);
+            }
+        }
+        for (const auto& [key, value] : second) {
+            if (!first.contains(key)) {
+                first[key] = value * timing.frac;
+            }
+        }
+    }
+    return first;
 }
 
 void compose_worlds(const s2_animation* handle, const std::vector<LocalBone>& sampled, float* out)
@@ -1869,6 +1983,24 @@ s2_result s2_animation_root_motion_delta(const s2_animation* animation, size_t c
         }
         for (int c = 0; c < 4; ++c) {
             out_rotation[c] = delta.rotation[static_cast<size_t>(c)];
+        }
+    });
+}
+
+s2_result s2_animation_sample_morph_values(const s2_animation* animation, size_t clip_index, float time,
+                                           s2_animation_morph_value_callback callback, void* user,
+                                           s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (callback == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "morph value sampling requires a callback");
+        }
+        if (clip_index >= handle->clips.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation clip index out of range");
+        }
+        for (const auto& [name, value] : sample_data_values(handle, handle->clips[clip_index], time)) {
+            callback(name.c_str(), value, user);
         }
     });
 }
