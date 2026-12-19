@@ -8,6 +8,7 @@ add_subdirectory(src/texture)
 add_subdirectory(src/mesh)
 add_subdirectory(src/material)
 add_subdirectory(src/deps)
+add_subdirectory(src/cache)
 
 add_library(libs2 INTERFACE)
 target_link_libraries(libs2 INTERFACE
@@ -19,6 +20,7 @@ target_link_libraries(libs2 INTERFACE
     s2_mesh
     s2_material
     s2_deps
+    s2_cache
 )
 add_library(libs2::libs2 ALIAS libs2)
 

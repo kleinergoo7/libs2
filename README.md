@@ -18,9 +18,9 @@ written in C++20 with a stable C ABI and optional C++-friendly headers.
 ```
 libs2/include/libs2/   public C ABI headers (s2_core, s2_vpk, s2_kv3,
                        s2_resource, s2_texture, s2_model, s2_material,
-                       s2_asset_source)
+                       s2_asset_source, s2_cache)
 libs2/src/             modules: core, vpk, kv3, resource, texture, mesh,
-                       material, deps
+                       material, deps, cache
 libs2/tests/           unit tests, real-CS2 integration tests, fuzz targets
 libs2/third_party/     LZ4, bcdec, meshoptimizer decoders, doctest,
                        stb_image_write (see NOTICE)

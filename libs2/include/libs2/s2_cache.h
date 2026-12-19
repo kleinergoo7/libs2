@@ -1,0 +1,45 @@
+/*
+ * libs2 - independent Source 2 asset loading library
+ * Runtime byte cache with LRU eviction.
+ *
+ * Thread-safe. Keys are asset paths; values are opaque byte strings (for
+ * example raw VPK file contents) copied in and out.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef LIBS2_S2_CACHE_H
+#define LIBS2_S2_CACHE_H
+
+#include <libs2/s2_core.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct s2_cache s2_cache;
+
+/* Creates a cache holding at most `capacity_bytes` of payload. */
+s2_result s2_cache_create(size_t capacity_bytes, s2_cache** out, s2_error* error);
+
+void s2_cache_free(s2_cache* cache);
+
+/* Stores a copy of `data` under `key`, replacing any previous entry and
+ * marking it most-recently-used. Evicts least-recently-used entries until
+ * the total fits the capacity. Fails if the single entry exceeds capacity. */
+s2_result s2_cache_put(s2_cache* cache, const char* key, const void* data, size_t size, s2_error* error);
+
+/* Copies the entry for `key` into `out` (caller frees with s2_buffer_free())
+ * and marks it most-recently-used. */
+s2_result s2_cache_get(const s2_cache* cache, const char* key, s2_buffer* out, s2_error* error);
+
+bool s2_cache_contains(const s2_cache* cache, const char* key);
+s2_result s2_cache_remove(s2_cache* cache, const char* key, s2_error* error);
+
+size_t s2_cache_entry_count(const s2_cache* cache);
+size_t s2_cache_total_bytes(const s2_cache* cache);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* LIBS2_S2_CACHE_H */

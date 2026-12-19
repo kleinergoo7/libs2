@@ -68,12 +68,15 @@ Everything below is verified against a real Counter-Strike 2 installation
 - Not yet: int/float/vector/string params, dynamic attributes, shader
   feature evaluation.
 
-## Dependencies
+## Dependencies, caching, async
 
-- Asset source resolves logical paths (`materials/….vmat`) to compiled
-  paths (`….vmat_c`) inside a VPK.
-- Not yet: full transitive closure API with cycle reporting, runtime cache,
-  asynchronous loading. (Planned milestones.)
+- Asset sources resolve logical paths (`materials/….vmat`) to compiled
+  paths (`….vmat_c`) inside a VPK **or a loose directory tree**
+  (`s2_asset_source_open_directory`; `..` components are rejected).
+- Runtime byte cache (`s2_cache`): LRU eviction by total bytes, thread-safe.
+- Asynchronous reads (`s2_asset_source_read_async`) run on a shared worker
+  pool; completion callbacks own the returned buffer.
+- Not yet: full transitive closure API with cycle reporting.
 
 ## Maps / animation / sound
 
