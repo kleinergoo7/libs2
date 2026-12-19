@@ -30,6 +30,7 @@ typedef struct s2_resource s2_resource;
 #define S2_BLOCK_CTRL 0x4C525443u /* 'CTRL' */
 #define S2_BLOCK_INSG 0x47534E49u /* 'INSG' */
 #define S2_BLOCK_PHYS 0x53594850u /* 'PHYS' */
+#define S2_BLOCK_MRPH 0x4850524Du /* 'MRPH' */
 
 /* A borrowed view of one block. Valid while the resource is alive. */
 typedef struct s2_block_view {

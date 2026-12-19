@@ -125,9 +125,25 @@ Everything below is verified against a real Counter-Strike 2 installation
   matching model. Additive AG2 clips compose with delta scales
   authored around zero. Agent models pose correctly with matching
   character clips.
-- Limitations: flex (morph) and user/material channels are skipped;
+- Limitations: flex (morph) channels in animation segments are
+  materialized only through the morph module's rules API, not sampled
+  into poses; user/material channels are skipped;
   root motion and float curves are not applied; auto layers and IK
   locks are not evaluated; secondary animations are ignored.
+
+## Morphs (flexes)
+
+- Embedded MRPH morph sets decode through the new `s2_morph` module:
+  flex controllers (name/type/min/max), flex rules evaluated with a
+  full FlexOps stack interpreter (fetch1/fetch2, arithmetic, NWay,
+  Combo, Dominate, TwoWay, RemapValClamped, DME eyelid ops), and
+  atlas-decoded per-vertex deltas for both bundles (position-speed
+  and normal-wrinkle) with range/offset dequantization and
+  snap-to-zero. The atlas texture loads through an asset source.
+- Limitations: the first MRPH block wins for multi-mesh morph sets;
+  external `vmorf_c` sets are loaded only when no MRPH block is
+  embedded and a source is given via `s2_morph_from_model`'s source
+  argument for the atlas; viewer morphing is CPU-side via `--flex`.
 
 ## Maps
 

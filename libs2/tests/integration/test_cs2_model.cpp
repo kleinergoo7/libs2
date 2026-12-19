@@ -3,6 +3,7 @@
 #include <libs2/s2_animation.h>
 #include <libs2/s2_asset_source.h>
 #include <libs2/s2_model.h>
+#include <libs2/s2_morph.h>
 #include <libs2/s2_resource.h>
 #include <libs2/s2_vpk.h>
 
@@ -35,6 +36,11 @@ struct ResourceHandle {
 struct ModelHandle {
     s2_model* model = nullptr;
     ~ModelHandle() { s2_model_free(model); }
+};
+
+struct MorphHandle {
+    s2_morph_set* morphs = nullptr;
+    ~MorphHandle() { s2_morph_free(morphs); }
 };
 
 struct AnimationHandle {
@@ -255,4 +261,79 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
         CHECK(ag2_differs);
         s2_asset_source_free(ag2_source);
     }
+}
+
+TEST_CASE("CS2 agent morph set decodes controllers and deltas")
+{
+    const std::filesystem::path pak = cs2_root() / "game/csgo/pak01_dir.vpk";
+    if (!std::filesystem::exists(pak)) {
+        MESSAGE("CS2 not installed, skipping");
+        return;
+    }
+    VpkHandle vpk;
+    s2_error error{};
+    REQUIRE(s2_vpk_open(pak.c_str(), &vpk.vpk, &error) == S2_OK);
+    const char* path = "agents/models/ctm_fbi/ctm_fbi.vmdl_c";
+    s2_vpk_entry_info info{};
+    if (s2_vpk_find_entry(vpk.vpk, path, &info, &error) != S2_OK) {
+        MESSAGE("asset not present, skipping");
+        return;
+    }
+    s2_buffer file{};
+    REQUIRE(s2_vpk_read_file(vpk.vpk, path, &file, &error) == S2_OK);
+    ResourceHandle resource;
+    REQUIRE(s2_resource_from_memory(file.data, file.size, path, &resource.resource, &error) == S2_OK);
+    s2_buffer_free(&file);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+
+    s2_asset_source* source = nullptr;
+    REQUIRE(s2_asset_source_open_vpk(pak.c_str(), &source, &error) == S2_OK);
+    MorphHandle morphs;
+    REQUIRE(s2_morph_from_model(model.model, source, &morphs.morphs, &error) == S2_OK);
+    s2_asset_source_free(source);
+
+    MESSAGE("fbi controllers: " << s2_morph_controller_count(morphs.morphs)
+                                << " morphs: " << s2_morph_count(morphs.morphs)
+                                << " atlas: " << s2_morph_has_atlas(morphs.morphs));
+    CHECK(s2_morph_controller_count(morphs.morphs) >= 3);
+    CHECK(s2_morph_count(morphs.morphs) == 3);
+    CHECK(s2_morph_has_atlas(morphs.morphs));
+
+    int blink_morph = -1;
+    for (size_t i = 0; i < s2_morph_count(morphs.morphs); ++i) {
+        const char* morph_name = nullptr;
+        REQUIRE(s2_morph_name_at(morphs.morphs, i, &morph_name, &error) == S2_OK);
+        REQUIRE(morph_name != nullptr);
+        if (std::string(morph_name) == "blink_eyes") {
+            blink_morph = static_cast<int>(i);
+        }
+    }
+    REQUIRE(blink_morph >= 0);
+
+    bool found_delta = false;
+    for (size_t v = 0; v < 20000 && !found_delta; ++v) {
+        float delta[4] = {};
+        REQUIRE(s2_morph_flex_delta(morphs.morphs, static_cast<size_t>(blink_morph), v,
+                                    S2_MORPH_POSITION_SPEED, delta, &error) == S2_OK);
+        found_delta = delta[0] != 0.0f || delta[1] != 0.0f || delta[2] != 0.0f;
+    }
+    CHECK(found_delta);
+
+    // Evaluating rules with only eye_blink driven should weight blink_eyes.
+    const size_t controllers = s2_morph_controller_count(morphs.morphs);
+    std::vector<float> values(controllers, 0.0f);
+    for (size_t i = 0; i < controllers; ++i) {
+        s2_flex_controller_view controller{};
+        REQUIRE(s2_morph_controller_at(morphs.morphs, i, &controller, &error) == S2_OK);
+        REQUIRE(controller.name != nullptr);
+        if (std::string(controller.name) == "eye_blink") {
+            values[i] = 1.0f;
+        }
+    }
+    std::vector<float> weights(s2_morph_count(morphs.morphs), 0.0f);
+    REQUIRE(s2_morph_evaluate_rules(morphs.morphs, values.data(), values.size(), weights.data(),
+                                    weights.size(), &error) == S2_OK);
+    MESSAGE("blink weight with eye_blink=1: " << weights[static_cast<size_t>(blink_morph)]);
+    CHECK(weights[static_cast<size_t>(blink_morph)] > 0.0f);
 }

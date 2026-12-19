@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 #include <libs2/s2_animation.h>
 #include <libs2/s2_map.h>
+#include <libs2/s2_morph.h>
 #include <libs2/s2_asset_source.h>
 #include <libs2/s2_material.h>
 #include <libs2/s2_model.h>
@@ -483,6 +484,7 @@ int main(int argc, char** argv)
     float pose1 = 0.0f;
     bool sequence_requested = false;
     std::string ag2_path;
+    std::vector<std::pair<std::string, float>> flex_specs;
     std::string map_name;
     int64_t map_limit = -1;
 
@@ -513,6 +515,12 @@ int main(int argc, char** argv)
             pose1 = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--ag2" && i + 1 < argc) {
             ag2_path = argv[++i];
+        } else if (arg == "--flex" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t eq = spec.find('=');
+            if (eq != std::string::npos) {
+                flex_specs.emplace_back(spec.substr(0, eq), static_cast<float>(std::atof(spec.c_str() + eq + 1)));
+            }
         } else if (arg == "--map" && i + 1 < argc) {
             map_name = argv[++i];
         } else if (arg == "--map-limit" && i + 1 < argc) {
@@ -549,7 +557,9 @@ int main(int argc, char** argv)
     };
     std::vector<PreparedMesh> prepared;
 
+    s2_morph_set* morph_set = nullptr;
     auto cleanup = [&] {
+        s2_morph_free(morph_set);
         s2_model_free(model);
         s2_map_free(map);
         s2_asset_source_free(map_source);
@@ -712,6 +722,31 @@ int main(int argc, char** argv)
     gl.load();
     GLuint program = compile_program(gl);
 
+    std::vector<std::pair<size_t, float>> active_flexes;
+    if (!flex_specs.empty() && model != nullptr) {
+        if (s2_morph_from_model(model, source, &morph_set, &error) == S2_OK) {
+            for (const auto& [flex_name, flex_weight] : flex_specs) {
+                size_t morph_index = static_cast<size_t>(-1);
+                for (size_t mi = 0; mi < s2_morph_count(morph_set); ++mi) {
+                    const char* morph_name = nullptr;
+                    if (s2_morph_name_at(morph_set, mi, &morph_name, &error) == S2_OK && morph_name != nullptr &&
+                        flex_name == morph_name) {
+                        morph_index = mi;
+                        break;
+                    }
+                }
+                if (morph_index == static_cast<size_t>(-1)) {
+                    std::fprintf(stderr, "warning: morph '%s' not found\n", flex_name.c_str());
+                } else {
+                    active_flexes.emplace_back(morph_index, flex_weight);
+                    std::printf("flex %s = %.3f\n", flex_name.c_str(), flex_weight);
+                }
+            }
+        } else {
+            std::fprintf(stderr, "morph load failed: %s\n", error.message);
+        }
+    }
+
     std::map<std::string, GLuint> texture_cache;
     Scene scene;
     for (int c = 0; c < 3; ++c) {
@@ -735,9 +770,20 @@ int main(int argc, char** argv)
         std::vector<float> interleaved;
         interleaved.reserve(view.vertex_count * 16);
         for (size_t v = 0; v < view.vertex_count; ++v) {
-            interleaved.push_back(view.positions[v * 3 + 0]);
-            interleaved.push_back(view.positions[v * 3 + 1]);
-            interleaved.push_back(view.positions[v * 3 + 2]);
+            float px = view.positions[v * 3 + 0];
+            float py = view.positions[v * 3 + 1];
+            float pz = view.positions[v * 3 + 2];
+            for (const auto& [morph_index, morph_weight] : active_flexes) {
+                float delta[4] = {};
+                if (s2_morph_flex_delta(morph_set, morph_index, v, S2_MORPH_POSITION_SPEED, delta, &error) == S2_OK) {
+                    px += delta[0] * morph_weight;
+                    py += delta[1] * morph_weight;
+                    pz += delta[2] * morph_weight;
+                }
+            }
+            interleaved.push_back(px);
+            interleaved.push_back(py);
+            interleaved.push_back(pz);
             if (view.normals != nullptr) {
                 interleaved.push_back(view.normals[v * 3 + 0]);
                 interleaved.push_back(view.normals[v * 3 + 1]);
