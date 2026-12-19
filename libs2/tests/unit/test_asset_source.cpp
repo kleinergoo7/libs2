@@ -58,9 +58,12 @@ void async_callback(s2_buffer buffer, s2_result result, void* user)
         }
         state->done = true;
         state->completions += 1;
+        // Notify while holding the lock: once the waiter observes the last
+        // completion it may destroy the state, so the notify must be ordered
+        // before it can proceed.
+        state->condition.notify_all();
     }
     s2_buffer_free(&buffer);
-    state->condition.notify_all();
 }
 
 void throwing_callback(s2_buffer /*buffer*/, s2_result /*result*/, void* /*user*/)
