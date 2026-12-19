@@ -32,7 +32,17 @@ typedef struct s2_mesh_view {
     int32_t mesh_index;        /* index in the model's mesh tables, or -1 */
     uint64_t lod_mask;         /* bit N set => present in LOD level N (0 = no entry) */
     uint64_t mesh_group_mask;  /* bit N set => belongs to mesh group N */
+    const uint16_t* blend_indices; /* blend_count per vertex, remapped to skeleton space */
+    const float* blend_weights;    /* blend_count per vertex, sums to ~1 */
+    uint32_t blend_count;          /* 0 when the mesh is not skinned */
 } s2_mesh_view;
+
+/* One skeleton bone. inverse_bind_pose is a column-major 4x4. */
+typedef struct s2_bone_view {
+    const char* name; /* borrowed from the model */
+    int32_t parent_index;
+    float inverse_bind_pose[16];
+} s2_bone_view;
 
 /* Parses a compiled model resource. The resource is retained and may be
  * released by the caller afterwards. Mesh buffers are decoded on first use. */
@@ -78,6 +88,9 @@ s2_result s2_model_mesh_group_name_at(const s2_model* model, size_t index, const
                                       s2_error* error);
 
 /* --- Referenced external meshes ------------------------------------------ */
+
+size_t s2_model_bone_count(const s2_model* model);
+s2_result s2_model_bone_at(const s2_model* model, size_t index, s2_bone_view* out, s2_error* error);
 
 size_t s2_model_reference_mesh_count(const s2_model* model);
 s2_result s2_model_reference_mesh_at(const s2_model* model, size_t index, int32_t* mesh_index,

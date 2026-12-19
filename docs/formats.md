@@ -63,8 +63,17 @@ Everything below is verified against a real Counter-Strike 2 installation
 - Referenced external meshes (`m_refMeshes`) are listed with mesh index,
   LOD mask and resource name; decoding those separate `vmesh_c` resources
   is left to caller composition through an asset source.
-- **Not yet:** skinning/blend attributes are parsed by layout but not
-  applied (bind pose), morphs, meshlets (`MSLT`), tools buffers.
+- Skinning data: `BLENDINDICES`/`BLENDWEIGHT(S)` decoded for the common
+  DXGI formats (R8G8B8A8_UINT/UNORM, R16G16_SINT/UNORM,
+  R16G16B16A16_SINT/UINT/UNORM, R32G32B32A32_SINT) and remapped into model
+  skeleton space via `m_remappingTable*`. The model skeleton
+  (`s2_model_bone_at`) carries names, parents and inverse bind poses,
+  composed from the DATA `m_modelSkeleton` bind pose (MDAT `m_skeleton`
+  as fallback).
+- **Not yet:** animation *clip* decoding (ANIM/ASEQ segment codecs),
+  morphs, meshlets (`MSLT`), tools buffers. Rendering uses the bind pose;
+  the viewer exercises GPU skinning with a `--pose-bone/--pose-angle`
+  test rotation.
 
 ## Materials (VMAT)
 

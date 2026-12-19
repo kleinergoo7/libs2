@@ -227,6 +227,9 @@ const char* kVertexShader = R"GLSL(
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
+layout(location = 3) in vec4 joints;
+layout(location = 4) in vec4 weights;
+uniform mat4 uBones[256];
 uniform mat4 model;
 uniform mat4 view;
 uniform mat4 projection;
@@ -234,8 +237,12 @@ out vec3 world_normal;
 out vec2 frag_uv;
 void main()
 {
-    vec4 world = model * vec4(position, 1.0);
-    world_normal = mat3(model) * normal;
+    mat4 skin = weights.x * uBones[int(joints.x + 0.5)]
+              + weights.y * uBones[int(joints.y + 0.5)]
+              + weights.z * uBones[int(joints.z + 0.5)]
+              + weights.w * uBones[int(joints.w + 0.5)];
+    vec4 world = model * skin * vec4(position, 1.0);
+    world_normal = mat3(model) * mat3(skin) * normal;
     frag_uv = uv;
     gl_Position = projection * view * world;
 }
@@ -430,6 +437,8 @@ int main(int argc, char** argv)
     std::string model_path = "weapons/models/ak47/weapon_rif_ak47.vmdl";
     const char* screenshot = nullptr;
     bool wireframe = false;
+    int pose_bone = -1;
+    float pose_angle_deg = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -439,10 +448,17 @@ int main(int argc, char** argv)
             screenshot = argv[++i];
         } else if (arg == "--wireframe") {
             wireframe = true;
+        } else if (arg == "--pose-bone" && i + 1 < argc) {
+            pose_bone = std::atoi(argv[++i]);
+        } else if (arg == "--pose-angle" && i + 1 < argc) {
+            pose_angle_deg = static_cast<float>(std::atof(argv[++i]));
         } else if (!arg.empty() && arg[0] != '-') {
             model_path = arg;
         } else {
-            std::fprintf(stderr, "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] [model]\n", argv[0]);
+            std::fprintf(stderr,
+                         "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
+                         "[--pose-bone N --pose-angle DEG] [model]\n",
+                         argv[0]);
             return 2;
         }
     }
@@ -575,7 +591,7 @@ int main(int argc, char** argv)
         gpu.material = view.material_path != nullptr ? view.material_path : "";
 
         std::vector<float> interleaved;
-        interleaved.reserve(view.vertex_count * 8);
+        interleaved.reserve(view.vertex_count * 16);
         for (size_t v = 0; v < view.vertex_count; ++v) {
             interleaved.push_back(view.positions[v * 3 + 0]);
             interleaved.push_back(view.positions[v * 3 + 1]);
@@ -596,6 +612,26 @@ int main(int argc, char** argv)
                 interleaved.push_back(0.0f);
                 interleaved.push_back(0.0f);
             }
+            if (view.blend_count > 0 && view.blend_indices != nullptr) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    interleaved.push_back(static_cast<float>(view.blend_indices[v * view.blend_count + c]));
+                }
+            } else {
+                interleaved.push_back(0.0f);
+                interleaved.push_back(0.0f);
+                interleaved.push_back(0.0f);
+                interleaved.push_back(0.0f);
+            }
+            if (view.blend_count > 0 && view.blend_weights != nullptr) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    interleaved.push_back(view.blend_weights[v * view.blend_count + c]);
+                }
+            } else {
+                interleaved.push_back(1.0f);
+                interleaved.push_back(0.0f);
+                interleaved.push_back(0.0f);
+                interleaved.push_back(0.0f);
+            }
         }
 
         gl.gen_vertex_arrays(1, &gpu.vao);
@@ -609,7 +645,7 @@ int main(int argc, char** argv)
         gl.buffer_data(GL_ELEMENT_ARRAY_BUFFER,
                        static_cast<GLsizeiptr>(view.index_count * sizeof(uint32_t)), view.indices, GL_STATIC_DRAW);
 
-        const GLsizei stride = static_cast<GLsizei>(sizeof(float) * 8);
+        const GLsizei stride = static_cast<GLsizei>(sizeof(float) * 16);
         gl.vertex_attrib_pointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer(1, 3, GL_FLOAT, GL_FALSE, stride,
@@ -618,6 +654,12 @@ int main(int argc, char** argv)
         gl.vertex_attrib_pointer(2, 2, GL_FLOAT, GL_FALSE, stride,
                                  reinterpret_cast<const void*>(sizeof(float) * 6));
         gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer(3, 4, GL_FLOAT, GL_FALSE, stride,
+                                 reinterpret_cast<const void*>(sizeof(float) * 8));
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer(4, 4, GL_FLOAT, GL_FALSE, stride,
+                                 reinterpret_cast<const void*>(sizeof(float) * 12));
+        gl.enable_vertex_attrib_array(4);
         gl.bind_vertex_array(0);
 
         auto [it, inserted] = texture_cache.try_emplace(gpu.material, 0);
@@ -641,6 +683,24 @@ int main(int argc, char** argv)
     const GLint loc_projection = gl.get_uniform_location(program, "projection");
     const GLint loc_albedo = gl.get_uniform_location(program, "albedo");
     const GLint loc_light = gl.get_uniform_location(program, "light_dir");
+    const GLint loc_bones = gl.get_uniform_location(program, "uBones[0]");
+
+    // Bind pose is the identity skin; --pose-bone rotates one bone about the
+    // source Y axis through the origin so skinning is visibly exercised.
+    const size_t bone_count = s2_model_bone_count(model);
+    std::vector<Mat4> bone_skin(bone_count, identity());
+    if (pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
+        const float angle = pose_angle_deg * 3.14159265f / 180.0f;
+        const float c = std::cos(angle);
+        const float sn = std::sin(angle);
+        Mat4 rotation = identity();
+        rotation[0] = c;
+        rotation[2] = -sn;
+        rotation[8] = sn;
+        rotation[10] = c;
+        bone_skin[static_cast<size_t>(pose_bone)] = rotation;
+        std::printf("posing bone %d by %.1f degrees\n", pose_bone, pose_angle_deg);
+    }
 
     gl.use_program(program);
     gl.uniform1i(loc_albedo, 0);
@@ -675,6 +735,10 @@ int main(int argc, char** argv)
         const Mat4 model_matrix = source_to_y_up();
 
         gl.use_program(program);
+        if (loc_bones >= 0 && !bone_skin.empty()) {
+            gl.uniform_matrix4fv(loc_bones, static_cast<GLsizei>(bone_skin.size()), GL_FALSE,
+                                 bone_skin.data()->data());
+        }
         gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, model_matrix.data());
         gl.uniform_matrix4fv(loc_view, 1, GL_FALSE, view.data());
         gl.uniform_matrix4fv(loc_projection, 1, GL_FALSE, projection.data());

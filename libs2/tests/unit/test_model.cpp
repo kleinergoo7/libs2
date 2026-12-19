@@ -61,20 +61,24 @@ std::vector<uint8_t> text_bytes(const char* text)
     return std::vector<uint8_t>(text, text + std::strlen(text) + 1);
 }
 
-// One quad: positions (0..1), uv == position.xy, stride 20 bytes.
+// One quad: positions (0..1), uv == position.xy, raw joints, weights.
+// Stride is 28 bytes: pos(12) uv(8) joints(4) weights(4).
 std::vector<uint8_t> make_vertices()
 {
-    const float verts[][5] = {
-        {0, 0, 0, 0, 0},
-        {1, 0, 0, 1, 0},
-        {1, 1, 0, 1, 1},
-        {0, 1, 0, 0, 1},
+    struct Vertex {
+        float pos_uv[5];
+        uint8_t joints[4];
+        uint8_t weights[4];
+    };
+    const Vertex verts[] = {
+        {{0, 0, 0, 0, 0}, {0, 1, 2, 0}, {255, 0, 0, 0}},
+        {{1, 0, 0, 1, 0}, {1, 0, 0, 0}, {128, 128, 0, 0}},
+        {{1, 1, 0, 1, 1}, {2, 2, 0, 0}, {255, 0, 0, 0}},
+        {{0, 1, 0, 0, 1}, {0, 0, 0, 0}, {255, 0, 0, 0}},
     };
     std::vector<uint8_t> data;
-    for (const auto& vertex : verts) {
-        const auto* bytes = reinterpret_cast<const uint8_t*>(vertex);
-        data.insert(data.end(), bytes, bytes + sizeof(vertex));
-    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(verts);
+    data.assign(bytes, bytes + sizeof(verts));
     return data;
 }
 
@@ -96,12 +100,14 @@ const char* kCtrlTemplate = R"KV3({
                 {
                     m_nBlockIndex = %d
                     m_nElementCount = 4
-                    m_nElementSizeInBytes = 20
+                    m_nElementSizeInBytes = 28
                     m_bMeshoptCompressed = false
                     m_bCompressedZSTD = false
                     m_inputLayoutFields = [
                         { m_pSemanticName = "POSITION" m_nSemanticIndex = 0 m_Format = 6 m_nOffset = 0 },
-                        { m_pSemanticName = "TEXCOORD" m_nSemanticIndex = 0 m_Format = 16 m_nOffset = 12 }
+                        { m_pSemanticName = "TEXCOORD" m_nSemanticIndex = 0 m_Format = 16 m_nOffset = 12 },
+                        { m_pSemanticName = "BLENDINDICES" m_nSemanticIndex = 0 m_Format = 30 m_nOffset = 20 },
+                        { m_pSemanticName = "BLENDWEIGHT" m_nSemanticIndex = 0 m_Format = 28 m_nOffset = 24 }
                     ]
                 }
             ]
@@ -147,6 +153,15 @@ const char* kData = R"KV3({
     m_refMeshGroupMasks = [1]
     m_meshGroups = ["body_@a", "body_@b"]
     m_nDefaultMeshGroupMask = 1
+    m_remappingTableStarts = [0]
+    m_remappingTable = [2, 0, 1]
+    m_modelSkeleton = {
+        m_boneName = ["root", "mid", "leaf"]
+        m_nParent = [-1, 0, 1]
+        m_bonePosParent = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        m_boneRotParent = [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
+        m_boneScaleParent = [1, 1, 1]
+    }
 })KV3";
 
 std::string format_text(const char* templ, int value)
@@ -238,6 +253,17 @@ TEST_CASE("synthetic model decodes one quad mesh")
     CHECK(mesh.lod_mask == 1);
     CHECK(mesh.mesh_group_mask == 1);
 
+    // Blend data: raw joints [0,1,2,0] remap through [2,0,1] to [2,0,1,2].
+    REQUIRE(mesh.blend_count == 4);
+    REQUIRE(mesh.blend_indices != nullptr);
+    REQUIRE(mesh.blend_weights != nullptr);
+    CHECK(mesh.blend_indices[0] == 2);
+    CHECK(mesh.blend_indices[1] == 0);
+    CHECK(mesh.blend_indices[2] == 1);
+    CHECK(mesh.blend_indices[3] == 2);
+    CHECK(mesh.blend_weights[0] == doctest::Approx(1.0f));
+    CHECK(mesh.blend_weights[4] == doctest::Approx(128.0f / 255.0f));
+
     SUBCASE("LOD levels, switch distances and selection")
     {
         CHECK(s2_model_lod_level_count(model.model) == 2);
@@ -280,6 +306,28 @@ TEST_CASE("synthetic model decodes one quad mesh")
         CHECK(std::string(ref_name) == "models/ref_mesh.vmesh");
         CHECK(s2_model_reference_mesh_at(model.model, 4, &ref_index, &ref_mask, &ref_name, &error) ==
               S2_ERR_BOUNDS);
+    }
+
+    SUBCASE("skeleton composes the bind pose")
+    {
+        REQUIRE(s2_model_bone_count(model.model) == 3);
+        s2_bone_view bone{};
+        REQUIRE(s2_model_bone_at(model.model, 0, &bone, &error) == S2_OK);
+        REQUIRE(bone.name != nullptr);
+        CHECK(std::string(bone.name) == "root");
+        CHECK(bone.parent_index == -1);
+
+        REQUIRE(s2_model_bone_at(model.model, 2, &bone, &error) == S2_OK);
+        CHECK(std::string(bone.name) == "leaf");
+        CHECK(bone.parent_index == 1);
+        // Leaf world position is (1,1,0); inverse bind translation negates it.
+        CHECK(bone.inverse_bind_pose[12] == doctest::Approx(-1.0f));
+        CHECK(bone.inverse_bind_pose[13] == doctest::Approx(-1.0f));
+        CHECK(bone.inverse_bind_pose[14] == doctest::Approx(0.0f));
+        CHECK(bone.inverse_bind_pose[0] == doctest::Approx(1.0f));
+        CHECK(bone.inverse_bind_pose[5] == doctest::Approx(1.0f));
+
+        CHECK(s2_model_bone_at(model.model, 9, &bone, &error) == S2_ERR_BOUNDS);
     }
 
     SUBCASE("second access returns the cached mesh")
@@ -341,7 +389,7 @@ TEST_CASE("synthetic model rejects malformed descriptions")
     SUBCASE("truncated vertex data")
     {
         std::vector<uint8_t> truncated = make_vertices();
-        truncated.resize(40); // descriptor promises 4 * 20 bytes
+        truncated.resize(40); // descriptor promises 4 * 28 bytes
         const std::vector<uint8_t> bytes = make_model_resource(0, 5, &truncated);
         ResourceHandle resource;
         REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,

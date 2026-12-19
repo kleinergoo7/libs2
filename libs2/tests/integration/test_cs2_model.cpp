@@ -93,6 +93,9 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
         }
         CHECK(mesh.bounds_min[0] <= mesh.bounds_max[0]);
         CHECK(mesh.lod_mask == 0xFF); // both AK-47 bodies are in every LOD level
+        CHECK(mesh.blend_count == 4);
+        CHECK(mesh.blend_indices != nullptr);
+        CHECK(mesh.blend_weights != nullptr);
         CHECK(mesh.bounds_min[1] <= mesh.bounds_max[1]);
         CHECK(mesh.bounds_min[2] <= mesh.bounds_max[2]);
 
@@ -130,4 +133,17 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
     REQUIRE(s2_model_mesh_at(model.model, 2, &hd, &error) == S2_OK);
     CHECK(hd.mesh_index == 1);
     CHECK(hd.mesh_group_mask == 1);
+
+    // Model skeleton and skinned blend data on the real asset.
+    CHECK(s2_model_bone_count(model.model) == 7);
+    s2_bone_view root_bone{};
+    REQUIRE(s2_model_bone_at(model.model, 0, &root_bone, &error) == S2_OK);
+    REQUIRE(root_bone.name != nullptr);
+    CHECK(std::string(root_bone.name) == "weapon");
+    CHECK(root_bone.parent_index == -1);
+    s2_bone_view bolt{};
+    REQUIRE(s2_model_bone_at(model.model, 2, &bolt, &error) == S2_OK);
+    REQUIRE(bolt.name != nullptr);
+    CHECK(std::string(bolt.name) == "bolt");
+    CHECK(bolt.parent_index == 1);
 }

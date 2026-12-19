@@ -8,7 +8,9 @@
 #include <libs2/s2_kv3.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -184,6 +186,9 @@ struct DecodedMesh {
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
+    std::vector<uint16_t> blend_indices;
+    std::vector<float> blend_weights;
+    uint32_t blend_count = 0;
     std::vector<uint32_t> indices;
     float bounds_min[3] = {0, 0, 0};
     float bounds_max[3] = {0, 0, 0};
@@ -218,6 +223,15 @@ struct s2_model {
     uint64_t default_mesh_group_mask = 0;
     std::vector<std::string> mesh_group_names;
     std::vector<ReferenceMesh> reference_meshes;
+
+    struct Bone {
+        std::string name;
+        int32_t parent_index = -1;
+        float inverse_bind_pose[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    };
+    std::vector<Bone> bones;
+    std::vector<int32_t> remap_starts;
+    std::vector<int32_t> remap_table;
 
     std::vector<EmbeddedMesh> embedded;
     std::vector<ModelSlot> slots;
@@ -543,6 +557,194 @@ std::vector<uint64_t> read_u64_array(s2_kv3* document, const std::optional<s2_kv
     return result;
 }
 
+using Mat4Array = std::array<float, 16>;
+
+Mat4Array mat_identity()
+{
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}
+
+Mat4Array mat_multiply(const Mat4Array& a, const Mat4Array& b)
+{
+    Mat4Array result{};
+    result.fill(0);
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[static_cast<size_t>(k * 4 + row)] * b[static_cast<size_t>(col * 4 + k)];
+            }
+            result[static_cast<size_t>(col * 4 + row)] = sum;
+        }
+    }
+    return result;
+}
+
+// Local bone matrix T * R(quat xyzw) * S, column-major.
+Mat4Array mat_from_pos_quat_scale(const float pos[3], const float quat_in[4], const float scale_in[3])
+{
+    float x = quat_in[0], y = quat_in[1], z = quat_in[2], w = quat_in[3];
+    const float len = std::sqrt(x * x + y * y + z * z + w * w);
+    if (len <= 0.0f) {
+        x = 0; y = 0; z = 0; w = 1;
+    } else {
+        x /= len; y /= len; z /= len; w /= len;
+    }
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+
+    Mat4Array m = mat_identity();
+    m[0] = (1.0f - 2.0f * (yy + zz)) * scale_in[0];
+    m[1] = (2.0f * (xy + wz)) * scale_in[1];
+    m[2] = (2.0f * (xz - wy)) * scale_in[2];
+    m[4] = (2.0f * (xy - wz)) * scale_in[0];
+    m[5] = (1.0f - 2.0f * (xx + zz)) * scale_in[1];
+    m[6] = (2.0f * (yz + wx)) * scale_in[2];
+    m[8] = (2.0f * (xz + wy)) * scale_in[0];
+    m[9] = (2.0f * (yz - wx)) * scale_in[1];
+    m[10] = (1.0f - 2.0f * (xx + yy)) * scale_in[2];
+    m[12] = pos[0];
+    m[13] = pos[1];
+    m[14] = pos[2];
+    return m;
+}
+
+Mat4Array mat_invert_affine(const Mat4Array& m)
+{
+    const float a = m[0], b = m[4], c = m[8];
+    const float d = m[1], e = m[5], f = m[9];
+    const float g = m[2], h = m[6], i = m[10];
+    const float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (std::fabs(det) < 1e-12f) {
+        return mat_identity();
+    }
+    const float inv_det = 1.0f / det;
+    Mat4Array r = mat_identity();
+    r[0] = (e * i - f * h) * inv_det;
+    r[4] = (c * h - b * i) * inv_det;
+    r[8] = (b * f - c * e) * inv_det;
+    r[1] = (f * g - d * i) * inv_det;
+    r[5] = (a * i - c * g) * inv_det;
+    r[9] = (c * d - a * f) * inv_det;
+    r[2] = (d * h - e * g) * inv_det;
+    r[6] = (b * g - a * h) * inv_det;
+    r[10] = (a * e - b * d) * inv_det;
+    const float tx = m[12], ty = m[13], tz = m[14];
+    r[12] = -(r[0] * tx + r[4] * ty + r[8] * tz);
+    r[13] = -(r[1] * tx + r[5] * ty + r[9] * tz);
+    r[14] = -(r[2] * tx + r[6] * ty + r[10] * tz);
+    return r;
+}
+
+std::array<float, 3> read_vec3_kv(s2_kv3* document, const std::optional<s2_kv3_value>& value, size_t index)
+{
+    std::array<float, 3> result = {0, 0, 0};
+    const auto items = kv_array(document, value);
+    if (index >= items.size()) {
+        return result;
+    }
+    const std::vector<float> components = read_floats_array(document, items[index]);
+    for (size_t c = 0; c < components.size() && c < 3; ++c) {
+        result[c] = components[c];
+    }
+    return result;
+}
+
+std::array<float, 4> read_vec4_kv(s2_kv3* document, const std::optional<s2_kv3_value>& value, size_t index)
+{
+    std::array<float, 4> result = {0, 0, 0, 1};
+    const auto items = kv_array(document, value);
+    if (index >= items.size()) {
+        return result;
+    }
+    const std::vector<float> components = read_floats_array(document, items[index]);
+    for (size_t c = 0; c < components.size() && c < 4; ++c) {
+        result[c] = components[c];
+    }
+    return result;
+}
+
+float read_scalar_kv(s2_kv3* document, const std::optional<s2_kv3_value>& value, size_t index, float fallback)
+{
+    const auto items = kv_array(document, value);
+    if (index >= items.size()) {
+        return fallback;
+    }
+    const auto& item = items[index];
+    if (item.type == S2_KV3_ARRAY) {
+        const std::vector<float> components = read_floats_array(document, item);
+        return components.empty() ? fallback : components[0];
+    }
+    const std::vector<float> components = read_floats_array(document, item);
+    return components.empty() ? fallback : components[0];
+}
+
+// Parses the DATA m_modelSkeleton parallel arrays and composes the bind
+// pose down the hierarchy to derive inverse bind matrices.
+void parse_model_skeleton(s2_model& model, s2_kv3* document, const s2_kv3_value& root)
+{
+    const auto skeleton = kv_get(document, root, "m_modelSkeleton");
+    if (!skeleton || skeleton->type != S2_KV3_OBJECT) {
+        return;
+    }
+    const auto names = kv_array(document, kv_get(document, *skeleton, "m_boneName"));
+    if (names.empty()) {
+        return;
+    }
+    const auto parents = kv_array(document, kv_get(document, *skeleton, "m_nParent"));
+    const auto positions = kv_get(document, *skeleton, "m_bonePosParent");
+    const auto rotations = kv_get(document, *skeleton, "m_boneRotParent");
+    const auto scales = kv_get(document, *skeleton, "m_boneScaleParent");
+
+    std::vector<Mat4Array> worlds(names.size());
+    std::vector<char> computed(names.size(), 0);
+    const std::function<Mat4Array(size_t)> world_of = [&](size_t index) -> Mat4Array {
+        if (computed[index]) {
+            return worlds[index];
+        }
+        const std::array<float, 3> pos = read_vec3_kv(document, positions, index);
+        const std::array<float, 4> quat = read_vec4_kv(document, rotations, index);
+        float scale_components[3] = {1, 1, 1};
+        if (scales) {
+            const auto scale_items = kv_array(document, scales);
+            if (index < scale_items.size() && scale_items[index].type == S2_KV3_ARRAY) {
+                const auto comps = read_floats_array(document, scale_items[index]);
+                for (size_t c = 0; c < comps.size() && c < 3; ++c) {
+                    scale_components[c] = comps[c];
+                }
+            } else {
+                const float uniform = read_scalar_kv(document, scales, index, 1.0f);
+                scale_components[0] = scale_components[1] = scale_components[2] = uniform;
+            }
+        }
+        Mat4Array local = mat_from_pos_quat_scale(pos.data(), quat.data(), scale_components);
+        int32_t parent = -1;
+        if (index < parents.size()) {
+            parent = static_cast<int32_t>(kv_int(parents[index]));
+        }
+        Mat4Array world = local;
+        if (parent >= 0 && static_cast<size_t>(parent) < names.size() &&
+            static_cast<size_t>(parent) != index) {
+            world = mat_multiply(world_of(static_cast<size_t>(parent)), local);
+        }
+        worlds[index] = world;
+        computed[index] = 1;
+        return world;
+    };
+
+    model.bones.clear();
+    for (size_t i = 0; i < names.size(); ++i) {
+        s2_model::Bone bone;
+        bone.name = kv_string(names[i]);
+        bone.parent_index =
+            i < parents.size() ? static_cast<int32_t>(kv_int(parents[i])) : -1;
+        const Mat4Array inv = mat_invert_affine(world_of(i));
+        std::memcpy(bone.inverse_bind_pose, inv.data(), sizeof(inv));
+        model.bones.push_back(std::move(bone));
+    }
+}
+
 // Reads LOD masks, switch distances, mesh-group tables and referenced
 // meshes from the model's DATA block. Models without a DATA block simply
 // declare none of this.
@@ -588,6 +790,15 @@ void parse_model_info(s2_model& model)
         reference.lod_mask = i < model.lod_masks.size() ? model.lod_masks[i] : 0;
         reference.name = std::move(name);
         model.reference_meshes.push_back(std::move(reference));
+    }
+
+    parse_model_skeleton(model, document, root);
+
+    for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_remappingTableStarts"))) {
+        model.remap_starts.push_back(static_cast<int32_t>(kv_int(item)));
+    }
+    for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_remappingTable"))) {
+        model.remap_table.push_back(static_cast<int32_t>(kv_int(item)));
     }
 }
 
@@ -636,6 +847,53 @@ void parse_embedded_meshes(s2_model& model)
         }
         DocumentGuard mdat_guard{mdat_document};
         s2_kv3_value mdat_root = kv_root(mdat_document);
+
+        if (model.bones.empty()) {
+            if (const auto skeleton = kv_get(mdat_document, mdat_root, "m_skeleton")) {
+                const auto bones = kv_array(mdat_document, kv_get(mdat_document, *skeleton, "m_bones"));
+                std::vector<std::string> names;
+                names.reserve(bones.size());
+                for (const s2_kv3_value& bone_value : bones) {
+                    auto name = kv_get(mdat_document, bone_value, "m_boneName");
+                    names.push_back(name ? kv_string(*name) : std::string());
+                }
+                for (size_t bi = 0; bi < bones.size(); ++bi) {
+                    s2_model::Bone bone;
+                    bone.name = names[bi];
+                    bone.parent_index = -1;
+                    if (auto parent = kv_get(mdat_document, bones[bi], "m_parentName")) {
+                        const std::string parent_name = kv_string(*parent);
+                        for (size_t pi = 0; pi < names.size(); ++pi) {
+                            if (names[pi] == parent_name && !parent_name.empty()) {
+                                bone.parent_index = static_cast<int32_t>(pi);
+                                break;
+                            }
+                        }
+                    }
+                    if (auto inv = kv_get(mdat_document, bones[bi], "m_invBindPose")) {
+                        const std::vector<float> flat = read_floats_array(mdat_document, inv);
+                        Mat4Array converted = mat_identity();
+                        if (flat.size() >= 12) {
+                            // Row-major 3x4 (or 4x4) -> column-major 4x4.
+                            for (int row = 0; row < 3; ++row) {
+                                for (int col = 0; col < 4; ++col) {
+                                    converted[static_cast<size_t>(col * 4 + row)] =
+                                        flat[static_cast<size_t>(row * 4 + col)];
+                                }
+                            }
+                            if (flat.size() >= 16) {
+                                for (int col = 0; col < 4; ++col) {
+                                    converted[static_cast<size_t>(col * 4 + 3)] =
+                                        flat[static_cast<size_t>(3 * 4 + col)];
+                                }
+                            }
+                        }
+                        std::memcpy(bone.inverse_bind_pose, converted.data(), sizeof(converted));
+                    }
+                    model.bones.push_back(std::move(bone));
+                }
+            }
+        }
 
         for (s2_kv3_value scene_object : kv_array(mdat_document, kv_get(mdat_document, mdat_root, "m_sceneObjects"))) {
             const std::vector<float> bounds_min =
@@ -715,6 +973,99 @@ void decode_embedded_buffers(s2_model& model, EmbeddedMesh& mesh)
     mesh.buffers_decoded = true;
 }
 
+
+// Blend indices. Always expands to 4 joints per vertex.
+void read_blend_indices(const VertexStream& stream, uint32_t offset, uint32_t format,
+                        std::vector<uint16_t>& out)
+{
+    out.assign(stream.count * 4, 0);
+    auto clamp_index = [](int64_t value) -> uint16_t {
+        if (value < 0) {
+            return 0;
+        }
+        return static_cast<uint16_t>(std::min<int64_t>(value, 65535));
+    };
+    for (size_t i = 0; i < stream.count; ++i) {
+        const uint8_t* ptr = stream.data + i * stream.stride + offset;
+        uint16_t* dst = out.data() + i * 4;
+        switch (format) {
+        case 38: { // R16G16_SINT: two joints, duplicated like VRF
+            int16_t a = 0, b = 0;
+            std::memcpy(&a, ptr, 2);
+            std::memcpy(&b, ptr + 2, 2);
+            dst[0] = clamp_index(a);
+            dst[1] = clamp_index(b);
+            dst[2] = clamp_index(b);
+            dst[3] = clamp_index(b);
+            break;
+        }
+        case 30: // R8G8B8A8_UINT
+            for (int c = 0; c < 4; ++c) {
+                dst[c] = ptr[c];
+            }
+            break;
+        case 14: // R16G16B16A16_SINT
+            for (int c = 0; c < 4; ++c) {
+                int16_t v = 0;
+                std::memcpy(&v, ptr + c * 2, 2);
+                dst[c] = clamp_index(v);
+            }
+            break;
+        case 12: // R16G16B16A16_UINT
+            for (int c = 0; c < 4; ++c) {
+                uint16_t v = 0;
+                std::memcpy(&v, ptr + c * 2, 2);
+                dst[c] = v;
+            }
+            break;
+        case 4: // R32G32B32A32_SINT
+            for (int c = 0; c < 4; ++c) {
+                int32_t v = 0;
+                std::memcpy(&v, ptr + c * 4, 4);
+                dst[c] = clamp_index(v);
+            }
+            break;
+        default:
+            s2::fail(S2_ERR_UNSUPPORTED, "unsupported BLENDINDICES format " + std::to_string(format));
+        }
+    }
+}
+
+// Raw blend weight components (count varies by format).
+void read_blend_weight_components(const VertexStream& stream, uint32_t offset, uint32_t format,
+                                  std::vector<float>& out, size_t& components)
+{
+    switch (format) {
+    case 28: // R8G8B8A8_UNORM
+        components = 4;
+        break;
+    case 35: // R16G16_UNORM
+        components = 2;
+        break;
+    case 11: // R16G16B16A16_UNORM
+        components = 8;
+        break;
+    default:
+        s2::fail(S2_ERR_UNSUPPORTED, "unsupported blend weight format " + std::to_string(format));
+    }
+    out.assign(stream.count * components, 0.0f);
+    for (size_t i = 0; i < stream.count; ++i) {
+        const uint8_t* ptr = stream.data + i * stream.stride + offset;
+        float* dst = out.data() + i * components;
+        if (format == 28) {
+            for (size_t c = 0; c < 4; ++c) {
+                dst[c] = static_cast<float>(ptr[c]) / 255.0f;
+            }
+        } else {
+            for (size_t c = 0; c < components; ++c) {
+                uint16_t v = 0;
+                std::memcpy(&v, ptr + c * 2, 2);
+                dst[c] = static_cast<float>(v) / 65535.0f;
+            }
+        }
+    }
+}
+
 void build_mesh(s2_model& model, const ModelSlot& slot, DecodedMesh& out)
 {
     EmbeddedMesh& mesh = model.embedded[slot.embedded];
@@ -745,6 +1096,11 @@ void build_mesh(s2_model& model, const ModelSlot& slot, DecodedMesh& out)
     }
 
     bool has_position = false;
+    bool has_blend_indices = false;
+    bool has_blend_weights = false;
+    std::vector<uint16_t> raw_blend_indices;
+    std::vector<float> raw_blend_weights;
+    size_t weight_components = 0;
     for (int32_t buffer_index : draw.vertex_buffers) {
         if (buffer_index < 0 || static_cast<size_t>(buffer_index) >= mesh.vertex_buffers.size()) {
             s2::fail_bounds("draw call references an invalid vertex buffer");
@@ -766,6 +1122,14 @@ void build_mesh(s2_model& model, const ModelSlot& slot, DecodedMesh& out)
             } else if (field.semantic == "TEXCOORD" && field.semantic_index == 0 && !out.has_uvs) {
                 read_uv(stream, field.offset, field.format, out.uvs);
                 out.has_uvs = true;
+            } else if (field.semantic == "BLENDINDICES" && !has_blend_indices) {
+                read_blend_indices(stream, field.offset, field.format, raw_blend_indices);
+                has_blend_indices = true;
+            } else if ((field.semantic == "BLENDWEIGHT" || field.semantic == "BLENDWEIGHTS") &&
+                       !has_blend_weights) {
+                read_blend_weight_components(stream, field.offset, field.format, raw_blend_weights,
+                                             weight_components);
+                has_blend_weights = true;
             }
         }
     }
@@ -773,6 +1137,56 @@ void build_mesh(s2_model& model, const ModelSlot& slot, DecodedMesh& out)
         s2::fail(S2_ERR_UNSUPPORTED, "draw call has no supported POSITION attribute");
     }
     out.positions.resize(vertex_count * 3);
+
+    if (has_blend_indices) {
+        out.blend_count = 4;
+        // Remap mesh-local joints to model skeleton indices when the model
+        // declares a remap slice for this mesh; unknown joints clamp to 0.
+        int32_t remap_start = -1;
+        int32_t remap_length = 0;
+        const int32_t mesh_index = mesh.mesh_index;
+        if (mesh_index >= 0 && static_cast<size_t>(mesh_index) < model.remap_starts.size()) {
+            remap_start = model.remap_starts[static_cast<size_t>(mesh_index)];
+            const int32_t next = mesh_index + 1 < static_cast<int32_t>(model.remap_starts.size())
+                                     ? model.remap_starts[static_cast<size_t>(mesh_index) + 1]
+                                     : static_cast<int32_t>(model.remap_table.size());
+            remap_length = next - remap_start;
+        }
+        out.blend_indices.resize(vertex_count * 4);
+        for (size_t i = 0; i < vertex_count * 4; ++i) {
+            const int64_t raw = raw_blend_indices.empty() ? 0 : raw_blend_indices[i];
+            int64_t mapped = raw;
+            if (remap_start >= 0) {
+                mapped = (raw < remap_length && remap_start + raw < static_cast<int64_t>(model.remap_table.size()))
+                             ? model.remap_table[static_cast<size_t>(remap_start + raw)]
+                             : 0;
+            }
+            out.blend_indices[i] = static_cast<uint16_t>(std::clamp<int64_t>(mapped, 0, 65535));
+        }
+
+        out.blend_weights.assign(vertex_count * 4, 0.0f);
+        if (has_blend_weights) {
+            for (size_t v = 0; v < vertex_count; ++v) {
+                for (size_t c = 0; c < 4 && c < weight_components; ++c) {
+                    out.blend_weights[v * 4 + c] = raw_blend_weights[v * weight_components + c];
+                }
+            }
+        } else {
+            for (size_t v = 0; v < vertex_count; ++v) {
+                out.blend_weights[v * 4] = 1.0f;
+            }
+        }
+        // Zero-weight vertices fall back to full weight on joint slot 0.
+        for (size_t v = 0; v < vertex_count; ++v) {
+            float sum = 0;
+            for (int c = 0; c < 4; ++c) {
+                sum += out.blend_weights[v * 4 + c];
+            }
+            if (sum <= 0.0f) {
+                out.blend_weights[v * 4] = 1.0f;
+            }
+        }
+    }
 
     // Indices.
     if (draw.index_buffer >= 0) {
@@ -922,6 +1336,9 @@ s2_result s2_model_mesh_at(const s2_model* model, size_t index, s2_mesh_view* ou
         out->mesh_index = mesh.mesh_index;
         out->lod_mask = mesh.lod_mask;
         out->mesh_group_mask = mesh.mesh_group_mask;
+        out->blend_indices = mesh.blend_count > 0 ? mesh.blend_indices.data() : nullptr;
+        out->blend_weights = mesh.blend_count > 0 ? mesh.blend_weights.data() : nullptr;
+        out->blend_count = mesh.blend_count;
     });
 }
 uint32_t s2_model_lod_level_count(const s2_model* model)
@@ -1083,6 +1500,32 @@ s2_result s2_model_reference_mesh_at(const s2_model* model, size_t index, int32_
         *mesh_index = reference.mesh_index;
         *lod_mask = reference.lod_mask;
         *name = reference.name.c_str();
+    });
+}
+
+size_t s2_model_bone_count(const s2_model* model)
+{
+    try {
+        return check_handle(model)->bones.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_model_bone_at(const s2_model* model, size_t index, s2_bone_view* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_model* handle = check_handle(model);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "bone access requires an output view");
+        }
+        if (index >= handle->bones.size()) {
+            s2::fail(S2_ERR_BOUNDS, "bone index out of range");
+        }
+        const auto& bone = handle->bones[index];
+        out->name = bone.name.c_str();
+        out->parent_index = bone.parent_index;
+        std::memcpy(out->inverse_bind_pose, bone.inverse_bind_pose, sizeof(out->inverse_bind_pose));
     });
 }
 
