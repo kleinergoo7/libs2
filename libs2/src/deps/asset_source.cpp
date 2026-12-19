@@ -5,6 +5,7 @@
 #include <libs2/s2_vpk.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <cstdio>
@@ -232,6 +233,7 @@ WorkerPool& worker_pool()
 
 struct s2_asset_source {
     uint32_t magic = kMagic;
+    std::atomic<uint32_t> references{1};
     std::shared_ptr<Impl> impl;
 };
 
@@ -285,13 +287,23 @@ s2_result s2_asset_source_open_directory(const char* directory_path, s2_asset_so
     });
 }
 
+void s2_asset_source_retain(s2_asset_source* source)
+{
+    if (source == nullptr || source->magic != kMagic) {
+        return;
+    }
+    source->references.fetch_add(1, std::memory_order_relaxed);
+}
+
 void s2_asset_source_free(s2_asset_source* source)
 {
     if (source == nullptr || source->magic != kMagic) {
         return;
     }
-    source->magic = 0;
-    delete source; // in-flight async reads hold their own Impl reference
+    if (source->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        source->magic = 0;
+        delete source; // in-flight async reads hold their own Impl reference
+    }
 }
 
 s2_result s2_asset_source_set_cache(s2_asset_source* source, s2_cache* cache, s2_error* error)

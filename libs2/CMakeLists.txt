@@ -10,6 +10,7 @@ add_subdirectory(src/material)
 add_subdirectory(src/deps)
 add_subdirectory(src/cache)
 add_subdirectory(src/anim)
+add_subdirectory(src/map)
 
 add_library(libs2 INTERFACE)
 target_link_libraries(libs2 INTERFACE
@@ -23,6 +24,7 @@ target_link_libraries(libs2 INTERFACE
     s2_deps
     s2_cache
     s2_anim
+    s2_map
 )
 add_library(libs2::libs2 ALIAS libs2)
 

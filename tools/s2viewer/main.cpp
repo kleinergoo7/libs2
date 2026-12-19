@@ -6,6 +6,7 @@
 //
 // SPDX-License-Identifier: MIT
 #include <libs2/s2_animation.h>
+#include <libs2/s2_map.h>
 #include <libs2/s2_asset_source.h>
 #include <libs2/s2_material.h>
 #include <libs2/s2_model.h>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -98,6 +100,13 @@ Mat4 look_at(const float eye[3], const float center[3], const float up_in[3])
 }
 
 // Source 2 is Z-up; rotate to Y-up: (x, y, z) -> (x, z, -y).
+void transform_point(const Mat4& m, const float in[3], float out[3])
+{
+    out[0] = m[0] * in[0] + m[4] * in[1] + m[8] * in[2] + m[12];
+    out[1] = m[1] * in[0] + m[5] * in[1] + m[9] * in[2] + m[13];
+    out[2] = m[2] * in[0] + m[6] * in[1] + m[10] * in[2] + m[14];
+}
+
 Mat4 source_to_y_up()
 {
     Mat4 m = identity();
@@ -231,6 +240,7 @@ struct GpuMesh {
     GLuint texture = 0;
     size_t index_count = 0;
     std::string material;
+    Mat4 model_matrix = identity();
 };
 
 struct Scene {
@@ -283,25 +293,30 @@ void main()
 )GLSL";
 
 
-s2_resource* load_resource(s2_asset_source* source, const char* path, const char* what)
+s2_resource* load_resource(const std::vector<s2_asset_source*>& sources, const char* path, const char* what)
 {
     s2_error error{};
-    s2_buffer buffer{};
-    if (s2_asset_source_read(source, path, &buffer, &error) != S2_OK) {
-        std::fprintf(stderr, "cannot read %s '%s': %s\n", what, path, error.message);
-        return nullptr;
+    for (s2_asset_source* source : sources) {
+        if (source == nullptr) {
+            continue;
+        }
+        s2_buffer buffer{};
+        if (s2_asset_source_read(source, path, &buffer, &error) != S2_OK) {
+            continue;
+        }
+        s2_resource* resource = nullptr;
+        const s2_result result = s2_resource_from_memory(buffer.data, buffer.size, path, &resource, &error);
+        s2_buffer_free(&buffer);
+        if (result == S2_OK) {
+            return resource;
+        }
     }
-    s2_resource* resource = nullptr;
-    const s2_result result = s2_resource_from_memory(buffer.data, buffer.size, path, &resource, &error);
-    s2_buffer_free(&buffer);
-    if (result != S2_OK) {
-        std::fprintf(stderr, "cannot parse %s '%s': %s\n", what, path, error.message);
-        return nullptr;
-    }
-    return resource;
+    std::fprintf(stderr, "cannot load %s '%s': %s\n", what, path, error.message);
+    return nullptr;
 }
 
-GLuint make_texture(const GlFunctions& gl, s2_asset_source* source, const char* material_path)
+GLuint make_texture(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
+                    const char* material_path, uint32_t mip_level = 0)
 {
     GLuint texture_id = 0;
     gl.gen_textures(1, &texture_id);
@@ -317,7 +332,7 @@ GLuint make_texture(const GlFunctions& gl, s2_asset_source* source, const char* 
         return texture_id;
     }
 
-    s2_resource* material_resource = load_resource(source, material_path, "material");
+    s2_resource* material_resource = load_resource(sources, material_path, "material");
     if (material_resource == nullptr) {
         set_fallback();
         return texture_id;
@@ -334,15 +349,19 @@ GLuint make_texture(const GlFunctions& gl, s2_asset_source* source, const char* 
     }
 
     if (have_color && color_path != nullptr && color_path[0] != '\0') {
-        s2_resource* texture_resource = load_resource(source, color_path, "texture");
+        s2_resource* texture_resource = load_resource(sources, color_path, "texture");
         if (texture_resource != nullptr) {
             s2_texture* texture = nullptr;
             if (s2_texture_from_resource(texture_resource, &texture, &error) == S2_OK) {
+                const uint32_t mip_count = s2_texture_mip_count(texture);
+                const uint32_t mip = mip_count > 0 ? std::min(mip_level, mip_count - 1) : 0;
                 s2_buffer pixels{};
-                if (s2_texture_decode_rgba8(texture, 0, &pixels, &error) == S2_OK) {
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
-                                 static_cast<GLsizei>(s2_texture_width(texture)),
-                                 static_cast<GLsizei>(s2_texture_height(texture)), 0, GL_RGBA,
+                if (s2_texture_decode_rgba8(texture, mip, &pixels, &error) == S2_OK) {
+                    const GLsizei mip_width =
+                        static_cast<GLsizei>(std::max(1u, s2_texture_width(texture) >> mip));
+                    const GLsizei mip_height =
+                        static_cast<GLsizei>(std::max(1u, s2_texture_height(texture) >> mip));
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mip_width, mip_height, 0, GL_RGBA,
                                  GL_UNSIGNED_BYTE, pixels.data);
                     gl.generate_mipmap(GL_TEXTURE_2D);
                     s2_buffer_free(&pixels);
@@ -459,6 +478,8 @@ int main(int argc, char** argv)
     std::string clip_name;
     float clip_time = 0.0f;
     bool clip_requested = false;
+    std::string map_name;
+    int64_t map_limit = -1;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -478,12 +499,17 @@ int main(int argc, char** argv)
         } else if (arg == "--time" && i + 1 < argc) {
             clip_time = static_cast<float>(std::atof(argv[++i]));
             clip_requested = true;
+        } else if (arg == "--map" && i + 1 < argc) {
+            map_name = argv[++i];
+        } else if (arg == "--map-limit" && i + 1 < argc) {
+            map_limit = std::atoll(argv[++i]);
         } else if (!arg.empty() && arg[0] != '-') {
             model_path = arg;
         } else {
             std::fprintf(stderr,
                          "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
-                         "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] [model]\n",
+                         "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
+                         "[model | --map NAME [--map-limit N]]\n",
                          argv[0]);
             return 2;
         }
@@ -496,72 +522,141 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    s2_resource* model_resource = load_resource(source, model_path.c_str(), "model");
-    if (model_resource == nullptr) {
-        s2_asset_source_free(source);
-        return 1;
-    }
-
     s2_model* model = nullptr;
-    if (s2_model_from_resource(model_resource, &model, &error) != S2_OK) {
-        std::fprintf(stderr, "cannot parse model: %s\n", error.message);
-        s2_resource_release(model_resource);
-        s2_asset_source_free(source);
-        return 1;
-    }
-    s2_resource_release(model_resource);
+    s2_map* map = nullptr;
+    s2_asset_source* map_source = nullptr;
+    std::vector<s2_asset_source*> texture_sources{source};
+    uint32_t texture_mip = 0;
 
-    const size_t mesh_count = s2_model_mesh_count(model);
-    std::printf("model '%s': %zu meshes\n", model_path.c_str(), mesh_count);
-
-    const uint64_t default_group_mask = s2_model_default_mesh_group_mask(model);
-    std::vector<size_t> selected;
-    for (size_t i = 0; i < mesh_count; ++i) {
+    struct PreparedMesh {
         s2_mesh_view view{};
-        if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
-            continue;
-        }
-        const bool lod_ok = s2_model_mesh_in_lod(model, view.mesh_index, 0);
-        const bool group_ok =
-            view.mesh_group_mask == 0 || (view.mesh_group_mask & default_group_mask) != 0;
-        if (lod_ok && group_ok) {
-            selected.push_back(i);
-        }
-    }
-    if (selected.empty()) {
-        for (size_t i = 0; i < mesh_count; ++i) {
-            selected.push_back(i);
-        }
-    }
-    std::printf("rendering %zu of %zu meshes (LOD 0, default mesh groups)\n", selected.size(),
-                mesh_count);
+        Mat4 matrix = identity();
+    };
+    std::vector<PreparedMesh> prepared;
 
-    // Bounds over the selected meshes, in Y-up space.
+    auto cleanup = [&] {
+        s2_model_free(model);
+        s2_map_free(map);
+        s2_asset_source_free(map_source);
+        s2_asset_source_free(source);
+    };
+
+    if (!map_name.empty()) {
+        const std::filesystem::path map_vpk =
+            std::filesystem::path(vpk_path).parent_path() / "maps" / (map_name + ".vpk");
+        if (s2_asset_source_open_vpk(map_vpk.c_str(), &map_source, &error) != S2_OK) {
+            std::fprintf(stderr, "cannot open map VPK '%s': %s\n", map_vpk.c_str(), error.message);
+            cleanup();
+            return 1;
+        }
+        const std::string world_path = "maps/" + map_name + "/world.vwrld";
+        if (s2_map_open(map_source, world_path.c_str(), &map, &error) != S2_OK) {
+            std::fprintf(stderr, "cannot open map '%s': %s\n", world_path.c_str(), error.message);
+            cleanup();
+            return 1;
+        }
+        texture_sources = {map_source, source};
+        texture_mip = 3;
+        const size_t total_meshes = s2_map_mesh_count(map);
+        std::printf("map '%s': %zu instances, %zu entities, %zu meshes\n", map_name.c_str(),
+                    s2_map_instance_count(map), s2_map_entity_count(map), total_meshes);
+        for (size_t i = 0; i < total_meshes; ++i) {
+            s2_mesh_view view{};
+            uint32_t instance_index = 0;
+            if (s2_map_mesh_at(map, i, &view, &instance_index, &error) != S2_OK) {
+                continue;
+            }
+            if (map_limit >= 0 && static_cast<int64_t>(instance_index) >= map_limit) {
+                break;
+            }
+            const bool lod_ok = view.lod_mask == 0 || (view.lod_mask & 1ull) != 0;
+            if (!lod_ok) {
+                continue;
+            }
+            const char* instance_path = nullptr;
+            float transform[12] = {};
+            s2_map_instance_at(map, instance_index, &instance_path, transform, &error);
+            Mat4 instance_mat = identity();
+            for (int row = 0; row < 3; ++row) {
+                for (int col = 0; col < 4; ++col) {
+                    instance_mat[static_cast<size_t>(col * 4 + row)] = transform[row * 4 + col];
+                }
+            }
+            PreparedMesh item;
+            item.view = view;
+            item.matrix = multiply(source_to_y_up(), instance_mat);
+            prepared.push_back(item);
+        }
+        std::printf("rendering %zu map meshes\n", prepared.size());
+    } else {
+        s2_resource* model_resource = load_resource(texture_sources, model_path.c_str(), "model");
+        if (model_resource == nullptr) {
+            cleanup();
+            return 1;
+        }
+        if (s2_model_from_resource(model_resource, &model, &error) != S2_OK) {
+            std::fprintf(stderr, "cannot parse model: %s\n", error.message);
+            s2_resource_release(model_resource);
+            cleanup();
+            return 1;
+        }
+        s2_resource_release(model_resource);
+
+        const size_t mesh_count = s2_model_mesh_count(model);
+        std::printf("model '%s': %zu meshes\n", model_path.c_str(), mesh_count);
+
+        const uint64_t default_group_mask = s2_model_default_mesh_group_mask(model);
+        std::vector<size_t> selected;
+        for (size_t i = 0; i < mesh_count; ++i) {
+            s2_mesh_view view{};
+            if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
+                continue;
+            }
+            const bool lod_ok = s2_model_mesh_in_lod(model, view.mesh_index, 0);
+            const bool group_ok =
+                view.mesh_group_mask == 0 || (view.mesh_group_mask & default_group_mask) != 0;
+            if (lod_ok && group_ok) {
+                selected.push_back(i);
+            }
+        }
+        if (selected.empty()) {
+            for (size_t i = 0; i < mesh_count; ++i) {
+                selected.push_back(i);
+            }
+        }
+        std::printf("rendering %zu of %zu meshes (LOD 0, default mesh groups)\n", selected.size(),
+                    mesh_count);
+        for (size_t i : selected) {
+            PreparedMesh item;
+            if (s2_model_mesh_at(model, i, &item.view, &error) == S2_OK) {
+                item.matrix = source_to_y_up();
+                prepared.push_back(item);
+            }
+        }
+    }
+
+    // Bounds over prepared vertices in Y-up space.
     float overall_min[3] = {1e30f, 1e30f, 1e30f};
     float overall_max[3] = {-1e30f, -1e30f, -1e30f};
-    for (size_t i : selected) {
-        s2_mesh_view view{};
-        if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
-            std::fprintf(stderr, "mesh %zu: %s\n", i, error.message);
-            continue;
-        }
-        const float src_min[3] = {view.bounds_min[0], view.bounds_min[1], view.bounds_min[2]};
-        const float src_max[3] = {view.bounds_max[0], view.bounds_max[1], view.bounds_max[2]};
-        // (x, y, z) -> (x, z, -y)
-        const float mapped_min[3] = {src_min[0], src_min[2], -src_max[1]};
-        const float mapped_max[3] = {src_max[0], src_max[2], -src_min[1]};
-        for (int c = 0; c < 3; ++c) {
-            overall_min[c] = std::min(overall_min[c], mapped_min[c]);
-            overall_max[c] = std::max(overall_max[c], mapped_max[c]);
+    for (const PreparedMesh& item : prepared) {
+        for (size_t v = 0; v < item.view.vertex_count; ++v) {
+            float transformed[3] = {};
+            transform_point(item.matrix, item.view.positions + v * 3, transformed);
+            for (int c = 0; c < 3; ++c) {
+                overall_min[c] = std::min(overall_min[c], transformed[c]);
+                overall_max[c] = std::max(overall_max[c], transformed[c]);
+            }
         }
     }
+
+    std::printf("bounds min (%g, %g, %g) max (%g, %g, %g)\n", overall_min[0], overall_min[1],
+                overall_min[2], overall_max[0], overall_max[1], overall_max[2]);
 
     // Window.
     Display* display = XOpenDisplay(nullptr);
     if (display == nullptr) {
         std::fprintf(stderr, "cannot open X display\n");
-        s2_model_free(model);
-        s2_asset_source_free(source);
+        cleanup();
         return 1;
     }
 
@@ -583,8 +678,7 @@ int main(int argc, char** argv)
     if (visual == nullptr) {
         std::fprintf(stderr, "no suitable GLX visual\n");
         XCloseDisplay(display);
-        s2_model_free(model);
-        s2_asset_source_free(source);
+        cleanup();
         return 1;
     }
     GLXContext context = glXCreateContext(display, visual, nullptr, GL_TRUE);
@@ -607,12 +701,11 @@ int main(int argc, char** argv)
         scene.radius = 1.0f;
     }
 
-    for (size_t i : selected) {
-        s2_mesh_view view{};
-        if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
-            continue;
-        }
+    for (size_t pi = 0; pi < prepared.size(); ++pi) {
+        const size_t i = pi;
+        const s2_mesh_view& view = prepared[pi].view;
         GpuMesh gpu;
+        gpu.model_matrix = prepared[pi].matrix;
         gpu.index_count = view.index_count;
         gpu.material = view.material_path != nullptr ? view.material_path : "";
 
@@ -690,7 +783,7 @@ int main(int argc, char** argv)
 
         auto [it, inserted] = texture_cache.try_emplace(gpu.material, 0);
         if (inserted) {
-            it->second = make_texture(gl, source, gpu.material.c_str());
+            it->second = make_texture(gl, texture_sources, gpu.material.c_str(), texture_mip);
         }
         gpu.texture = it->second;
         scene.meshes.push_back(gpu);
@@ -715,11 +808,14 @@ int main(int argc, char** argv)
     // source Y axis through the origin so skinning is visibly exercised.
     const size_t bone_count = s2_model_bone_count(model);
     std::vector<Mat4> bone_skin(bone_count, identity());
+    if (bone_skin.empty()) {
+        bone_skin.push_back(identity()); // unskinned geometry samples bone 0
+    }
     if (bone_count > 256) {
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
     bool clip_sampled = false;
-    if (clip_requested) {
+    if (clip_requested && model != nullptr) {
         s2_animation* animation = nullptr;
         if (s2_animation_from_model(model, &animation, &error) == S2_OK) {
             size_t clip_index = static_cast<size_t>(-1);
@@ -805,20 +901,19 @@ int main(int argc, char** argv)
         };
         const float up[3] = {0.0f, 1.0f, 0.0f};
         const Mat4 view = look_at(eye, scene.center, up);
-        const Mat4 model_matrix = source_to_y_up();
-
         gl.use_program(program);
         if (loc_bones >= 0 && !bone_skin.empty()) {
             const GLsizei upload =
                 static_cast<GLsizei>(std::min<size_t>(bone_skin.size(), 256));
             gl.uniform_matrix4fv(loc_bones, upload, GL_FALSE, bone_skin.data()->data());
         }
-        gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, model_matrix.data());
+
         gl.uniform_matrix4fv(loc_view, 1, GL_FALSE, view.data());
         gl.uniform_matrix4fv(loc_projection, 1, GL_FALSE, projection.data());
 
         gl.active_texture(GL_TEXTURE0);
         for (const GpuMesh& mesh : scene.meshes) {
+            gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, mesh.model_matrix.data());
             glBindTexture(GL_TEXTURE_2D, mesh.texture);
             gl.bind_vertex_array(mesh.vao);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.index_count), GL_UNSIGNED_INT, nullptr);
@@ -837,8 +932,7 @@ int main(int argc, char** argv)
         glXDestroyContext(display, context);
         XDestroyWindow(display, window);
             XCloseDisplay(display);
-        s2_model_free(model);
-        s2_asset_source_free(source);
+        cleanup();
         return ok ? 0 : 1;
     }
 
@@ -899,7 +993,6 @@ int main(int argc, char** argv)
     glXDestroyContext(display, context);
     XDestroyWindow(display, window);
     XCloseDisplay(display);
-    s2_model_free(model);
-    s2_asset_source_free(source);
+    cleanup();
     return 0;
 }

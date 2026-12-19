@@ -116,7 +116,20 @@ Everything below is verified against a real Counter-Strike 2 installation
   not applied; the newer AnimGraph2 clip format (`vnmclip_c` CNmClip)
   is not yet decoded.
 
-## Maps / sound
+## Maps
 
-Not implemented yet. VPK entries of those types are listed
-but not decoded.
+- Compiled worlds (`vwrld`) are opened through an asset source: world
+  node bounds, scene-object instances (renderable model + 3x4 transform)
+  from each `vwnod`, and entities from the `vents` lump (classname,
+  targetname, origin, angles, connection count) resolved via the world
+  resource's RERL list. Instance models are parsed with the model module
+  and their draw calls are exposed flattened with per-mesh instance
+  indices. Verified against de_dust2 (138 instances, 415 entities).
+- Not yet: visibility/lightmap data (`vvis`, lightmap query KV3),
+  entity connections' contents, instancing beyond scene objects, and
+  per-instance LOD/group selection in the map API (the viewer uses LOD 0
+  and mip-biased textures in map mode).
+
+## Sound
+
+Not implemented yet.

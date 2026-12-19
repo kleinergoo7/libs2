@@ -29,6 +29,9 @@ s2_result s2_asset_source_open_vpk(const char* dir_vpk_path, s2_asset_source** o
 s2_result s2_asset_source_open_directory(const char* directory_path, s2_asset_source** out,
                                          s2_error* error);
 
+/* Asset sources are reference counted. Owners such as s2_map retain the
+ * source they are given; s2_asset_source_free() releases one reference. */
+void s2_asset_source_retain(s2_asset_source* source);
 void s2_asset_source_free(s2_asset_source* source);
 
 /* Installs an optional read cache (retained by the source; NULL clears it).

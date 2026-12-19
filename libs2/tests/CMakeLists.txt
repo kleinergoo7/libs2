@@ -5,11 +5,13 @@ add_executable(libs2_tests
     unit/test_cache.cpp
     unit/test_core.cpp
     unit/test_kv3.cpp
+    unit/test_map.cpp
     unit/test_model.cpp
     unit/test_resource.cpp
     unit/test_texture.cpp
     unit/test_vpk.cpp
     integration/test_cs2_kv3.cpp
+    integration/test_cs2_map.cpp
     integration/test_cs2_material.cpp
     integration/test_cs2_model.cpp
     integration/test_cs2_resource.cpp
