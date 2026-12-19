@@ -36,6 +36,12 @@ endif()
 
 add_test(NAME libs2_tests COMMAND libs2_tests)
 
+# The C ABI must be usable from plain C11.
+add_executable(libs2_c_abi_test c_abi/test_c_abi.c)
+target_link_libraries(libs2_c_abi_test PRIVATE libs2)
+target_compile_options(libs2_c_abi_test PRIVATE -Wall -Wextra)
+add_test(NAME libs2_c_abi_test COMMAND libs2_c_abi_test)
+
 if(LIBS2_BUILD_FUZZERS)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         message(FATAL_ERROR "LIBS2_BUILD_FUZZERS requires Clang (libFuzzer)")

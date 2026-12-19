@@ -7,6 +7,7 @@
 #ifndef LIBS2_S2_CORE_H
 #define LIBS2_S2_CORE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
