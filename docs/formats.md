@@ -70,8 +70,15 @@ Everything below is verified against a real Counter-Strike 2 installation
   (`s2_model_bone_at`) carries names, parents and inverse bind poses,
   composed from the DATA `m_modelSkeleton` bind pose (MDAT `m_skeleton`
   as fallback).
-- **Not yet:** animation *clip* decoding (ANIM/ASEQ segment codecs),
-  morphs, meshlets (`MSLT`), tools buffers. Rendering uses the bind pose;
+- Meshlets (`MSLT` blocks with packed-IVB draw calls) are **not yet
+  decoded**. Reconnaissance found no `MSLT` blocks in CS2 (0 of 570
+  Dust2 world-node models and 0 of 3,000 sampled `pak01` models), and
+  the MDAT meshlet descriptor layout could not be verified against a
+  real asset, so implementing it now would be guessing. The block
+  codec itself is documented in ValveResourceFormat's
+  `MeshletBuffer.cs` (14-bit vertex fields, 6-bit references over a
+  64-entry sliding window) for when an asset is available.
+- **Not yet:** tools buffers. Rendering uses the bind pose;
   the viewer exercises GPU skinning with a `--pose-bone/--pose-angle`
   test rotation.
 
