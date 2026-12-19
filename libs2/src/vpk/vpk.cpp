@@ -46,28 +46,38 @@ std::string_view read_cstring(const std::vector<uint8_t>& tree, size_t& position
 
 } // namespace
 
-std::string normalize_path(std::string_view path)
+namespace {
+
+// Shared normalization helper: writes into `out` (which must hold
+// path.size() bytes) and returns the used length.
+size_t normalize_path_impl(std::string_view path, char* out)
 {
-    std::string out;
-    out.reserve(path.size());
+    size_t length = 0;
     for (char ch : path) {
-        if (ch == '\\') {
-            out.push_back('/');
-        } else {
-            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-        }
-    }
-    // Collapse duplicate separators and strip a leading slash so that
-    // "/materials/x" and "materials//x" both resolve.
-    std::string collapsed;
-    collapsed.reserve(out.size());
-    for (char ch : out) {
-        if (ch == '/' && (collapsed.empty() || collapsed.back() == '/')) {
+        const char normalized =
+            ch == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        // Collapse duplicate separators and strip a leading slash so that
+        // "/materials/x" and "materials//x" both resolve.
+        if (normalized == '/' && (length == 0 || out[length - 1] == '/')) {
             continue;
         }
-        collapsed.push_back(ch);
+        out[length++] = normalized;
     }
-    return collapsed;
+    return length;
+}
+
+} // namespace
+
+std::string normalize_path(std::string_view path)
+{
+    std::string out(path.size(), '\0');
+    out.resize(normalize_path_impl(path, out.data()));
+    return out;
+}
+
+std::string_view normalize_path_into(std::string_view path, char* buffer)
+{
+    return std::string_view(buffer, normalize_path_impl(path, buffer));
 }
 
 Archive::Archive(const std::filesystem::path& path)
@@ -251,7 +261,16 @@ void VpkFile::parse_tree(const std::vector<uint8_t>& tree)
 
 const Entry* VpkFile::find(std::string_view path) const
 {
-    const std::string normalized = normalize_path(path);
+    // Avoid an allocation for typical paths; fall back for long ones.
+    char scratch[512];
+    std::string owned;
+    std::string_view normalized;
+    if (path.size() <= sizeof(scratch)) {
+        normalized = normalize_path_into(path, scratch);
+    } else {
+        owned = normalize_path(path);
+        normalized = owned;
+    }
     const auto it = entries_.find(normalized);
     return it == entries_.end() ? nullptr : &it->second;
 }

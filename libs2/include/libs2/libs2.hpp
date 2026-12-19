@@ -90,8 +90,16 @@ public:
     size_t size() const noexcept { return m_buffer.size; }
     bool empty() const noexcept { return m_buffer.size == 0; }
     std::span<const uint8_t> span() const noexcept { return {m_buffer.data, m_buffer.size}; }
-    std::string as_string() const { return std::string(reinterpret_cast<const char*>(m_buffer.data), m_buffer.size); }
-    std::vector<uint8_t> copy() const { return std::vector<uint8_t>(m_buffer.data, m_buffer.data + m_buffer.size); }
+    std::string as_string() const
+    {
+        return m_buffer.data != nullptr ? std::string(reinterpret_cast<const char*>(m_buffer.data), m_buffer.size)
+                                        : std::string();
+    }
+    std::vector<uint8_t> copy() const
+    {
+        return m_buffer.data != nullptr ? std::vector<uint8_t>(m_buffer.data, m_buffer.data + m_buffer.size)
+                                        : std::vector<uint8_t>();
+    }
     s2_buffer release() noexcept
     {
         s2_buffer result = m_buffer;

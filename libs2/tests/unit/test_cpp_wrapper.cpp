@@ -117,6 +117,28 @@ TEST_CASE("C++ asset source and cache wrappers compose")
     std::filesystem::remove_all(root);
 }
 
+TEST_CASE("C++ resolve grows its buffer for long paths")
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_cpp_long_test";
+    std::filesystem::remove_all(root);
+    std::string relative;
+    for (int i = 0; i < 10; ++i) {
+        relative += "a_very_long_directory_name_" + std::to_string(i) + "/";
+    }
+    relative += "asset.vmat_c";
+    std::filesystem::create_directories((root / relative).parent_path());
+    std::ofstream(root / relative, std::ios::binary) << "x";
+
+    s2::AssetSource source = s2::AssetSource::open_directory(root.c_str());
+    std::string logical = relative;
+    logical.resize(logical.size() - 2); // drop "_c"
+    const std::string resolved = source.resolve(logical.c_str());
+    CHECK(resolved == relative);
+    CHECK(resolved.size() > 256);
+
+    std::filesystem::remove_all(root);
+}
+
 TEST_CASE("C++ async wrapper delivers through std::function")
 {
     test_support::SyntheticVpk package("pak01", 2);

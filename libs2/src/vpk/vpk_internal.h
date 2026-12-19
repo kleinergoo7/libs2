@@ -49,6 +49,23 @@ private:
 // Lowercases and converts backslashes to forward slashes.
 std::string normalize_path(std::string_view path);
 
+// Same, into a caller buffer (must hold path.size() bytes). Returns a view.
+std::string_view normalize_path_into(std::string_view path, char* buffer);
+
+// Heterogeneous lookup so queries do not allocate.
+struct PathHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view value) const noexcept
+    {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
+struct PathEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+
 class VpkFile {
 public:
     // Opens a VPK directory file. Throws s2::Error on failure.
@@ -92,7 +109,7 @@ private:
     uint64_t embedded_data_offset_ = 0;
 
     std::unique_ptr<Archive> dir_archive_;
-    std::unordered_map<std::string, Entry> entries_;
+    std::unordered_map<std::string, Entry, PathHash, PathEqual> entries_;
 
     mutable std::mutex archives_mutex_;
     mutable std::unordered_map<uint16_t, ArchiveSlot> archives_;

@@ -681,8 +681,8 @@ uint32_t s2_texture_format(const s2_texture* texture)
     }
 }
 
-s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_buffer* out,
-                                  s2_error* error)
+s2_result s2_texture_decode_rgba8_ex(const s2_texture* texture, uint32_t mip, s2_buffer* out,
+                                    uint32_t* out_width, uint32_t* out_height, s2_error* error)
 {
     return s2::guard(error, [&] {
         const Texture& impl = check_handle(texture);
@@ -690,9 +690,19 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
             s2::fail(S2_ERR_INVALID_ARGUMENT, "s2_texture_decode_rgba8 requires an output buffer");
         }
         *out = s2_buffer{};
+        if (out_width != nullptr) {
+            *out_width = 0;
+        }
+        if (out_height != nullptr) {
+            *out_height = 0;
+        }
+
         if (impl.raw_image()) {
             if (mip != 0) {
                 s2::fail(S2_ERR_BOUNDS, "raw image textures only have mip 0");
+            }
+            if (impl.mip_tail.size() > static_cast<size_t>(INT32_MAX)) {
+                s2::fail(S2_ERR_UNSUPPORTED, "embedded texture image is too large");
             }
             int width = 0;
             int height = 0;
@@ -708,9 +718,16 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
             s2_buffer output = s2::alloc_buffer(byte_count);
             std::memcpy(output.data, decoded, byte_count);
             stbi_image_free(decoded);
+            if (out_width != nullptr) {
+                *out_width = static_cast<uint32_t>(width);
+            }
+            if (out_height != nullptr) {
+                *out_height = static_cast<uint32_t>(height);
+            }
             *out = output;
             return;
         }
+
         if (mip >= impl.header.mip_count) {
             s2::fail(S2_ERR_BOUNDS, "texture mip index out of range");
         }
@@ -732,21 +749,21 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
             s2::fail_bounds("texture mip data is truncated");
         }
 
-        std::vector<uint8_t> raw(raw_size);
+        // Only compressed mips need an intermediate buffer.
         const uint8_t* source = impl.mip_tail.data() + offset;
-        if (!compressed) {
-            std::memcpy(raw.data(), source, raw_size);
-        } else {
+        std::vector<uint8_t> decompressed;
+        if (compressed) {
+            decompressed.resize(static_cast<size_t>(raw_size));
             const int32_t compressed_size = impl.compressed_mip_sizes[mip];
             if (impl.compression_method == 1) {
                 const int written = LZ4_decompress_safe(reinterpret_cast<const char*>(source),
-                                                       reinterpret_cast<char*>(raw.data()),
+                                                       reinterpret_cast<char*>(decompressed.data()),
                                                        compressed_size, static_cast<int>(raw_size));
                 if (written < 0 || static_cast<uint64_t>(written) != raw_size) {
                     s2::fail_parse("failed to decompress LZ4 texture mip");
                 }
             } else if (impl.compression_method == 2) {
-                const size_t written = ZSTD_decompress(raw.data(), raw.size(), source,
+                const size_t written = ZSTD_decompress(decompressed.data(), decompressed.size(), source,
                                                       static_cast<size_t>(compressed_size));
                 if (ZSTD_isError(written) || written != raw_size) {
                     s2::fail_parse("failed to decompress Zstd texture mip");
@@ -754,6 +771,7 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
             } else {
                 s2::fail(S2_ERR_UNSUPPORTED, "unsupported mip compression");
             }
+            source = decompressed.data();
         }
 
         const uint32_t width = impl.mip_width(mip);
@@ -762,33 +780,46 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
 
         const uint64_t slice_pixels = static_cast<uint64_t>(width) * height;
         const uint64_t output_size = slice_pixels * slices * 4;
-        std::vector<uint8_t> decoded(static_cast<size_t>(output_size));
 
         const uint64_t block_slice_size = info.block_compressed
                                               ? static_cast<uint64_t>((width + 3) / 4) * ((height + 3) / 4) *
                                                     info.bytes_per_pixel_or_block
                                               : slice_pixels * info.bytes_per_pixel_or_block;
-        if (block_slice_size * slices > raw.size()) {
+        if (block_slice_size * slices > raw_size) {
             s2::fail_bounds("texture mip data is smaller than its dimensions require");
         }
 
-        for (uint32_t slice = 0; slice < slices; ++slice) {
-            const uint8_t* source_slice = raw.data() + block_slice_size * slice;
-            uint8_t* destination = decoded.data() + slice_pixels * 4 * slice;
-            if (info.block_compressed) {
-                decode_block_slice(source_slice, width, height, impl.header.format, destination);
-            } else {
-                decode_uncompressed(source_slice, static_cast<size_t>(slice_pixels), impl.header.format,
-                                    destination);
+        // Decode straight into the returned buffer; free it if decoding throws.
+        s2_buffer output = s2::alloc_buffer(static_cast<size_t>(output_size));
+        try {
+            for (uint32_t slice = 0; slice < slices; ++slice) {
+                const uint8_t* source_slice = source + block_slice_size * slice;
+                uint8_t* destination = output.data + slice_pixels * 4 * slice;
+                if (info.block_compressed) {
+                    decode_block_slice(source_slice, width, height, impl.header.format, destination);
+                } else {
+                    decode_uncompressed(source_slice, static_cast<size_t>(slice_pixels), impl.header.format,
+                                        destination);
+                }
             }
+        } catch (...) {
+            s2::free_buffer(&output);
+            throw;
         }
-
-        s2_buffer output = s2::alloc_buffer(decoded.size());
-        if (!decoded.empty()) {
-            std::memcpy(output.data, decoded.data(), decoded.size());
+        if (out_width != nullptr) {
+            *out_width = width;
+        }
+        if (out_height != nullptr) {
+            *out_height = height;
         }
         *out = output;
     });
+}
+
+s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_buffer* out,
+                                  s2_error* error)
+{
+    return s2_texture_decode_rgba8_ex(texture, mip, out, nullptr, nullptr, error);
 }
 
 } // extern "C"

@@ -118,6 +118,26 @@ TEST_CASE("VPK v2 reads chunk archives, embedded data and preload bytes")
     }
 }
 
+TEST_CASE("VPK handles paths longer than the stack buffer")
+{
+    test_support::SyntheticVpk package("pak01", 2);
+    std::string long_path(600, 'a');
+    for (size_t i = 50; i < long_path.size(); i += 51) {
+        long_path[i] = '/';
+    }
+    long_path += "/file.txt";
+    package.add_file(long_path, bytes("long"), 0, 0);
+    const std::filesystem::path dir = package.write();
+
+    VpkHandle handle;
+    s2_error error{};
+    REQUIRE(s2_vpk_open(dir.c_str(), &handle.vpk, &error) == S2_OK);
+    s2_buffer buffer{};
+    REQUIRE(s2_vpk_read_file(handle.vpk, long_path.c_str(), &buffer, &error) == S2_OK);
+    CHECK(as_string(buffer) == "long");
+    s2_buffer_free(&buffer);
+}
+
 TEST_CASE("VPK v1 directory files are supported")
 {
     test_support::SyntheticVpk package("pak01", 1);
