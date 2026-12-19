@@ -227,7 +227,17 @@ void write_synthetic_map(const std::filesystem::path& root)
                 keyValues3Data = { values = { classname = "worldspawn" targetname = "testmap" origin = [0, 0, 0] angles = [0, 0, 0] } }
             },
             {
-                m_connections = [ { } ]
+                m_connections = [
+                    {
+                        m_outputName = "OnPressed"
+                        m_targetName = "door_1"
+                        m_inputName = "Open"
+                        m_overrideParam = "2"
+                        m_flDelay = 0.5
+                        m_nTimesToFire = 1
+                        m_targetType = 3
+                    }
+                ]
                 keyValues3Data = { values = { classname = "info_player_counterterrorist" origin = [1, 2, 3] angles = [0, 90, 0] } }
             }
         ]
@@ -322,6 +332,22 @@ TEST_CASE("synthetic map loads world nodes, instances and entities")
     CHECK(entity.angles[1] == doctest::Approx(90.0f));
     CHECK(entity.connection_count == 1);
     CHECK(std::string(entity.targetname).empty());
+
+    s2_entity_connection_view connection{};
+    REQUIRE(s2_map_entity_connection_at(map.map, 1, 0, &connection, &error) == S2_OK);
+    REQUIRE(connection.output_name != nullptr);
+    CHECK(std::string(connection.output_name) == "OnPressed");
+    REQUIRE(connection.target_name != nullptr);
+    CHECK(std::string(connection.target_name) == "door_1");
+    REQUIRE(connection.input_name != nullptr);
+    CHECK(std::string(connection.input_name) == "Open");
+    REQUIRE(connection.override_param != nullptr);
+    CHECK(std::string(connection.override_param) == "2");
+    CHECK(connection.delay == doctest::Approx(0.5f));
+    CHECK(connection.times_to_fire == 1);
+    CHECK(connection.target_type == 3);
+    CHECK(s2_map_entity_connection_at(map.map, 1, 1, &connection, &error) == S2_ERR_BOUNDS);
+    CHECK(s2_map_entity_connection_at(map.map, 0, 0, &connection, &error) == S2_ERR_BOUNDS);
 
     REQUIRE(s2_map_entity_at(map.map, 2, &entity, &error) == S2_OK);
     CHECK(std::string(entity.classname) == "light");

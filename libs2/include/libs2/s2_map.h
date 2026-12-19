@@ -57,6 +57,21 @@ bool s2_map_entity_lump_found(const s2_map* map);
 size_t s2_map_entity_count(const s2_map* map);
 s2_result s2_map_entity_at(const s2_map* map, size_t index, s2_entity_view* out, s2_error* error);
 
+/* Entity I/O connections (one output firing one input on a target). */
+typedef struct s2_entity_connection_view {
+    const char* output_name;   /* borrowed, never NULL */
+    const char* target_name;   /* borrowed, never NULL */
+    const char* input_name;    /* borrowed, never NULL */
+    const char* override_param; /* borrowed, may be empty */
+    float delay;
+    int32_t times_to_fire;
+    uint32_t target_type;
+} s2_entity_connection_view;
+
+s2_result s2_map_entity_connection_at(const s2_map* map, size_t entity_index,
+                                      size_t connection_index, s2_entity_connection_view* out,
+                                      s2_error* error);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

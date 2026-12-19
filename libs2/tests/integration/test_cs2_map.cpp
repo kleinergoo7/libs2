@@ -62,6 +62,8 @@ TEST_CASE("de_dust2 loads instances, meshes and entities")
     CHECK(bounds_max[0] == doctest::Approx(3584.0f).epsilon(0.01));
     CHECK(bounds_max[1] == doctest::Approx(4608.0f).epsilon(0.01));
 
+    size_t total_connections = 0;
+    bool connection_fields_ok = true;
     bool worldspawn_found = false;
     for (size_t i = 0; i < entities; ++i) {
         s2_entity_view entity{};
@@ -73,8 +75,18 @@ TEST_CASE("de_dust2 loads instances, meshes and entities")
         for (int c = 0; c < 3; ++c) {
             CHECK(std::isfinite(entity.origin[c]));
         }
+        for (size_t k = 0; k < entity.connection_count; ++k) {
+            s2_entity_connection_view connection{};
+            REQUIRE(s2_map_entity_connection_at(map.map, i, k, &connection, &error) == S2_OK);
+            connection_fields_ok = connection_fields_ok && connection.output_name != nullptr &&
+                                   connection.target_name != nullptr && connection.input_name != nullptr;
+            ++total_connections;
+        }
     }
     CHECK(worldspawn_found);
+    MESSAGE("dust2 entity connections: " << total_connections);
+    CHECK(total_connections > 0);
+    CHECK(connection_fields_ok);
 
     const size_t meshes = s2_map_mesh_count(map.map);
     MESSAGE("dust2 draw-call meshes: " << meshes);

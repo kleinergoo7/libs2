@@ -59,6 +59,22 @@ std::string kv_string(const s2_kv3_value& value)
     return std::string(value.string, value.string_length);
 }
 
+int64_t kv_int(const s2_kv3_value& value)
+{
+    switch (value.type) {
+    case S2_KV3_INT:
+        return value.int_value;
+    case S2_KV3_UINT:
+        return static_cast<int64_t>(value.uint_value);
+    case S2_KV3_DOUBLE:
+        return static_cast<int64_t>(value.double_value);
+    case S2_KV3_BOOL:
+        return value.int_value != 0 ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
 float kv_float(const s2_kv3_value& value)
 {
     switch (value.type) {
@@ -174,12 +190,22 @@ struct s2_map {
     std::vector<Instance> instances;
     mutable std::mutex load_mutex; // serializes lazy instance loading
 
+    struct Connection {
+        std::string output_name;
+        std::string target_name;
+        std::string input_name;
+        std::string override_param;
+        float delay = 0.0f;
+        int32_t times_to_fire = 0;
+        uint32_t target_type = 0;
+    };
+
     struct Entity {
         std::string classname;
         std::string targetname;
         float origin[3] = {0, 0, 0};
         float angles[3] = {0, 0, 0};
-        uint32_t connection_count = 0;
+        std::vector<Connection> connections;
     };
     std::vector<Entity> entities;
 
@@ -347,10 +373,16 @@ s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** 
                             }
                         }
                     }
-                    if (const auto connections = kv_get(vents, entity, "m_connections")) {
-                        if (connections->type == S2_KV3_ARRAY) {
-                            parsed.connection_count = static_cast<uint32_t>(connections->size);
-                        }
+                    for (s2_kv3_value connection : kv_array(vents, kv_get(vents, entity, "m_connections"))) {
+                        s2_map::Connection decoded;
+                        if (const auto v = kv_get(vents, connection, "m_outputName")) decoded.output_name = kv_string(*v);
+                        if (const auto v = kv_get(vents, connection, "m_targetName")) decoded.target_name = kv_string(*v);
+                        if (const auto v = kv_get(vents, connection, "m_inputName")) decoded.input_name = kv_string(*v);
+                        if (const auto v = kv_get(vents, connection, "m_overrideParam")) decoded.override_param = kv_string(*v);
+                        if (const auto v = kv_get(vents, connection, "m_flDelay")) decoded.delay = kv_float(*v);
+                        if (const auto v = kv_get(vents, connection, "m_nTimesToFire")) decoded.times_to_fire = static_cast<int32_t>(kv_int(*v));
+                        if (const auto v = kv_get(vents, connection, "m_targetType")) decoded.target_type = static_cast<uint32_t>(kv_int(*v));
+                        parsed.connections.push_back(std::move(decoded));
                     }
                     map->entities.push_back(std::move(parsed));
                 }
@@ -508,7 +540,34 @@ s2_result s2_map_entity_at(const s2_map* map, size_t index, s2_entity_view* out,
             out->origin[c] = entity.origin[c];
             out->angles[c] = entity.angles[c];
         }
-        out->connection_count = entity.connection_count;
+        out->connection_count = static_cast<uint32_t>(entity.connections.size());
+    });
+}
+
+s2_result s2_map_entity_connection_at(const s2_map* map, size_t entity_index,
+                                      size_t connection_index, s2_entity_connection_view* out,
+                                      s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_map* handle = check_handle(map);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "connection access requires an output view");
+        }
+        if (entity_index >= handle->entities.size()) {
+            s2::fail(S2_ERR_BOUNDS, "map entity index out of range");
+        }
+        const auto& connections = handle->entities[entity_index].connections;
+        if (connection_index >= connections.size()) {
+            s2::fail(S2_ERR_BOUNDS, "entity connection index out of range");
+        }
+        const auto& connection = connections[connection_index];
+        out->output_name = connection.output_name.c_str();
+        out->target_name = connection.target_name.c_str();
+        out->input_name = connection.input_name.c_str();
+        out->override_param = connection.override_param.c_str();
+        out->delay = connection.delay;
+        out->times_to_fire = connection.times_to_fire;
+        out->target_type = connection.target_type;
     });
 }
 
