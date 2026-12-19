@@ -24,7 +24,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
+#include <sys/select.h>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -33,215 +35,56 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
+#include "camera.h"
+#include "gl_loader.h"
+#include "ui.h"
+
 namespace {
 
+using viewer::Camera;
+using viewer::GlFunctions;
+using viewer::Ui;
+
 // ---------------------------------------------------------------------------
-// Small matrix helpers (column major, OpenGL convention)
+// Matrix helpers (shared with the camera library where possible)
 // ---------------------------------------------------------------------------
 
 using Mat4 = std::array<float, 16>;
+using viewer::identity;
+using viewer::multiply;
+using viewer::source_to_y_up;
 
-Mat4 identity()
-{
-    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-}
-
-Mat4 multiply(const Mat4& a, const Mat4& b)
-{
-    Mat4 result{};
-    result.fill(0);
-    for (int col = 0; col < 4; ++col) {
-        for (int row = 0; row < 4; ++row) {
-            float sum = 0;
-            for (int k = 0; k < 4; ++k) {
-                sum += a[static_cast<size_t>(k * 4 + row)] * b[static_cast<size_t>(col * 4 + k)];
-            }
-            result[static_cast<size_t>(col * 4 + row)] = sum;
-        }
-    }
-    return result;
-}
-
-Mat4 perspective(float fovy_rad, float aspect, float near_plane, float far_plane)
-{
-    const float t = 1.0f / std::tan(fovy_rad * 0.5f);
-    Mat4 m{};
-    m.fill(0);
-    m[0] = t / aspect;
-    m[5] = t;
-    m[10] = (far_plane + near_plane) / (near_plane - far_plane);
-    m[11] = -1.0f;
-    m[14] = (2.0f * far_plane * near_plane) / (near_plane - far_plane);
-    return m;
-}
-
-Mat4 look_at(const float eye[3], const float center[3], const float up_in[3])
-{
-    float f[3] = {center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]};
-    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-    for (float& v : f) {
-        v /= fl;
-    }
-    float s[3] = {f[1] * up_in[2] - f[2] * up_in[1], f[2] * up_in[0] - f[0] * up_in[2],
-                  f[0] * up_in[1] - f[1] * up_in[0]};
-    const float sl = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
-    for (float& v : s) {
-        v /= sl;
-    }
-    const float u[3] = {s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]};
-
-    Mat4 m = identity();
-    m[0] = s[0];  m[1] = u[0];  m[2] = -f[0];
-    m[4] = s[1];  m[5] = u[1];  m[6] = -f[1];
-    m[8] = s[2];  m[9] = u[2];  m[10] = -f[2];
-    m[12] = -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]);
-    m[13] = -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]);
-    m[14] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
-    return m;
-}
-
-// Source 2 is Z-up; rotate to Y-up: (x, y, z) -> (x, z, -y).
 void transform_point(const Mat4& m, const float in[3], float out[3])
 {
-    out[0] = m[0] * in[0] + m[4] * in[1] + m[8] * in[2] + m[12];
-    out[1] = m[1] * in[0] + m[5] * in[1] + m[9] * in[2] + m[13];
-    out[2] = m[2] * in[0] + m[6] * in[1] + m[10] * in[2] + m[14];
+    const viewer::Vec3 p = viewer::transform_point(m, {in[0], in[1], in[2]});
+    out[0] = p.x;
+    out[1] = p.y;
+    out[2] = p.z;
 }
-
-Mat4 source_to_y_up()
-{
-    Mat4 m = identity();
-    m[5] = 0;  m[6] = 1;    // y' = z
-    m[9] = -1; m[10] = 0;   // z' = -y
-    return m;
-}
-
-// ---------------------------------------------------------------------------
-// OpenGL function loader (core 3.3 entry points not in the legacy headers)
-// ---------------------------------------------------------------------------
-
-template <typename T>
-T load_gl(const char* name)
-{
-    const void* proc = reinterpret_cast<const void*>(glXGetProcAddressARB(
-        reinterpret_cast<const GLubyte*>(name)));
-    if (proc == nullptr) {
-        std::fprintf(stderr, "missing OpenGL entry point: %s\n", name);
-        std::exit(1);
-    }
-    return reinterpret_cast<T>(const_cast<void*>(proc));
-}
-
-using PFNGLGENVERTEXARRAYS = void (*)(GLsizei, GLuint*);
-using PFNGLBINDVERTEXARRAY = void (*)(GLuint);
-using PFNGLDELETEVERTEXARRAYS = void (*)(GLsizei, const GLuint*);
-using PFNGLGENBUFFERSPROC = void (*)(GLsizei, GLuint*);
-using PFNGLBINDBUFFERPROC = void (*)(GLenum, GLuint);
-using PFNGLBUFFERDATAPROC = void (*)(GLenum, GLsizeiptr, const void*, GLenum);
-using PFNGLDELETEBUFFERSPROC = void (*)(GLsizei, const GLuint*);
-using PFNGLCREATESHADERPROC = GLuint (*)(GLenum);
-using PFNGLSHADERSOURCEPROC = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
-using PFNGLCOMPILESHADERPROC = void (*)(GLuint);
-using PFNGLGETSHADERIVPROC = void (*)(GLuint, GLenum, GLint*);
-using PFNGLGETSHADERINFOLOGPROC = void (*)(GLuint, GLsizei, GLsizei*, GLchar*);
-using PFNGLDELETESHADERPROC = void (*)(GLuint);
-using PFNGLCREATEPROGRAMPROC = GLuint (*)();
-using PFNGLATTACHSHADERPROC = void (*)(GLuint, GLuint);
-using PFNGLLINKPROGRAMPROC = void (*)(GLuint);
-using PFNGLGETPROGRAMIVPROC = void (*)(GLuint, GLenum, GLint*);
-using PFNGLGETPROGRAMINFOLOGPROC = void (*)(GLuint, GLsizei, GLsizei*, GLchar*);
-using PFNGLUSEPROGRAMPROC = void (*)(GLuint);
-using PFNGLDELETEPROGRAMPROC = void (*)(GLuint);
-using PFNGLGETUNIFORMLOCATIONPROC = GLint (*)(GLuint, const GLchar*);
-using PFNGLUNIFORMMATRIX4FVPROC = void (*)(GLint, GLsizei, GLboolean, const GLfloat*);
-using PFNGLVERTEXATTRIBPOINTERPROC = void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
-using PFNGLENABLEVERTEXATTRIBARRAYPROC = void (*)(GLuint);
-using PFNGLACTIVETEXTUREPROC = void (*)(GLenum);
-using PFNGLGENTEXTURESPROC = void (*)(GLsizei, GLuint*);
-using PFNGLDELETETEXTURESPROC = void (*)(GLsizei, const GLuint*);
-using PFNGLGENERATEMIPMAPPROC = void (*)(GLenum);
-using PFNGLUNIFORM1IPROC = void (*)(GLint, GLint);
-using PFNGLUNIFORM3FPROC = void (*)(GLint, GLfloat, GLfloat, GLfloat);
-
-struct GlFunctions {
-    PFNGLGENVERTEXARRAYS gen_vertex_arrays = nullptr;
-    PFNGLBINDVERTEXARRAY bind_vertex_array = nullptr;
-    PFNGLDELETEVERTEXARRAYS delete_vertex_arrays = nullptr;
-    PFNGLGENBUFFERSPROC gen_buffers = nullptr;
-    PFNGLBINDBUFFERPROC bind_buffer = nullptr;
-    PFNGLBUFFERDATAPROC buffer_data = nullptr;
-    PFNGLDELETEBUFFERSPROC delete_buffers = nullptr;
-    PFNGLCREATESHADERPROC create_shader = nullptr;
-    PFNGLSHADERSOURCEPROC shader_source = nullptr;
-    PFNGLCOMPILESHADERPROC compile_shader = nullptr;
-    PFNGLGETSHADERIVPROC get_shader_iv = nullptr;
-    PFNGLGETSHADERINFOLOGPROC get_shader_info_log = nullptr;
-    PFNGLDELETESHADERPROC delete_shader = nullptr;
-    PFNGLCREATEPROGRAMPROC create_program = nullptr;
-    PFNGLATTACHSHADERPROC attach_shader = nullptr;
-    PFNGLLINKPROGRAMPROC link_program = nullptr;
-    PFNGLGETPROGRAMIVPROC get_program_iv = nullptr;
-    PFNGLGETPROGRAMINFOLOGPROC get_program_info_log = nullptr;
-    PFNGLUSEPROGRAMPROC use_program = nullptr;
-    PFNGLDELETEPROGRAMPROC delete_program = nullptr;
-    PFNGLGETUNIFORMLOCATIONPROC get_uniform_location = nullptr;
-    PFNGLUNIFORMMATRIX4FVPROC uniform_matrix4fv = nullptr;
-    PFNGLVERTEXATTRIBPOINTERPROC vertex_attrib_pointer = nullptr;
-    PFNGLENABLEVERTEXATTRIBARRAYPROC enable_vertex_attrib_array = nullptr;
-    PFNGLACTIVETEXTUREPROC active_texture = nullptr;
-    PFNGLGENTEXTURESPROC gen_textures = nullptr;
-    PFNGLDELETETEXTURESPROC delete_textures = nullptr;
-    PFNGLGENERATEMIPMAPPROC generate_mipmap = nullptr;
-    PFNGLUNIFORM1IPROC uniform1i = nullptr;
-    PFNGLUNIFORM3FPROC uniform3f = nullptr;
-
-    void load()
-    {
-        gen_vertex_arrays = load_gl<PFNGLGENVERTEXARRAYS>("glGenVertexArrays");
-        bind_vertex_array = load_gl<PFNGLBINDVERTEXARRAY>("glBindVertexArray");
-        delete_vertex_arrays = load_gl<PFNGLDELETEVERTEXARRAYS>("glDeleteVertexArrays");
-        gen_buffers = load_gl<PFNGLGENBUFFERSPROC>("glGenBuffers");
-        bind_buffer = load_gl<PFNGLBINDBUFFERPROC>("glBindBuffer");
-        buffer_data = load_gl<PFNGLBUFFERDATAPROC>("glBufferData");
-        delete_buffers = load_gl<PFNGLDELETEBUFFERSPROC>("glDeleteBuffers");
-        create_shader = load_gl<PFNGLCREATESHADERPROC>("glCreateShader");
-        shader_source = load_gl<PFNGLSHADERSOURCEPROC>("glShaderSource");
-        compile_shader = load_gl<PFNGLCOMPILESHADERPROC>("glCompileShader");
-        get_shader_iv = load_gl<PFNGLGETSHADERIVPROC>("glGetShaderiv");
-        get_shader_info_log = load_gl<PFNGLGETSHADERINFOLOGPROC>("glGetShaderInfoLog");
-        delete_shader = load_gl<PFNGLDELETESHADERPROC>("glDeleteShader");
-        create_program = load_gl<PFNGLCREATEPROGRAMPROC>("glCreateProgram");
-        attach_shader = load_gl<PFNGLATTACHSHADERPROC>("glAttachShader");
-        link_program = load_gl<PFNGLLINKPROGRAMPROC>("glLinkProgram");
-        get_program_iv = load_gl<PFNGLGETPROGRAMIVPROC>("glGetProgramiv");
-        get_program_info_log = load_gl<PFNGLGETPROGRAMINFOLOGPROC>("glGetProgramInfoLog");
-        use_program = load_gl<PFNGLUSEPROGRAMPROC>("glUseProgram");
-        delete_program = load_gl<PFNGLDELETEPROGRAMPROC>("glDeleteProgram");
-        get_uniform_location = load_gl<PFNGLGETUNIFORMLOCATIONPROC>("glGetUniformLocation");
-        uniform_matrix4fv = load_gl<PFNGLUNIFORMMATRIX4FVPROC>("glUniformMatrix4fv");
-        vertex_attrib_pointer = load_gl<PFNGLVERTEXATTRIBPOINTERPROC>("glVertexAttribPointer");
-        enable_vertex_attrib_array = load_gl<PFNGLENABLEVERTEXATTRIBARRAYPROC>("glEnableVertexAttribArray");
-        active_texture = load_gl<PFNGLACTIVETEXTUREPROC>("glActiveTexture");
-        gen_textures = load_gl<PFNGLGENTEXTURESPROC>("glGenTextures");
-        delete_textures = load_gl<PFNGLDELETETEXTURESPROC>("glDeleteTextures");
-        generate_mipmap = load_gl<PFNGLGENERATEMIPMAPPROC>("glGenerateMipmap");
-        uniform1i = load_gl<PFNGLUNIFORM1IPROC>("glUniform1i");
-        uniform3f = load_gl<PFNGLUNIFORM3FPROC>("glUniform3f");
-    }
-};
 
 // ---------------------------------------------------------------------------
 // Asset loading
 // ---------------------------------------------------------------------------
 
+struct MaterialTextures {
+    GLuint albedo = 0;
+    GLuint normal = 0;
+    GLuint roughness = 0;
+    GLuint metalness = 0;
+};
+
 struct GpuMesh {
     GLuint vao = 0;
     GLuint vbo = 0;
     GLuint ebo = 0;
-    GLuint texture = 0;
+    MaterialTextures textures;
     size_t index_count = 0;
     std::string material;
     Mat4 model_matrix = identity();
+    uint64_t lod_mask = 0;
+    uint64_t group_mask = 0;
+    float bounds_min[3] = {0, 0, 0};
+    float bounds_max[3] = {0, 0, 0};
 };
 
 struct Scene {
@@ -257,13 +100,16 @@ layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
 layout(location = 3) in vec4 joints;
 layout(location = 4) in vec4 weights;
+layout(location = 5) in vec4 tangent;
 uniform mat4 uBones[256];
 uniform mat4 model;
 uniform vec3 uRootOffset;
 uniform mat4 view;
 uniform mat4 projection;
-out vec3 world_normal;
-out vec2 frag_uv;
+out vec3 v_world_pos;
+out vec3 v_normal;
+out vec3 v_tangent;
+out vec2 v_uv;
 void main()
 {
     mat4 skin = weights.x * uBones[int(joints.x + 0.5)]
@@ -271,26 +117,74 @@ void main()
               + weights.z * uBones[int(joints.z + 0.5)]
               + weights.w * uBones[int(joints.w + 0.5)];
     vec4 world = model * (skin * vec4(position, 1.0) + vec4(uRootOffset, 0.0));
-    world_normal = mat3(model) * mat3(skin) * normal;
-    frag_uv = uv;
+    v_world_pos = world.xyz;
+    mat3 m = mat3(model) * mat3(skin);
+    v_normal = m * normal;
+    v_tangent = m * tangent.xyz;
+    v_uv = uv;
     gl_Position = projection * view * world;
 }
 )GLSL";
 
 const char* kFragmentShader = R"GLSL(
 #version 330 core
-in vec3 world_normal;
-in vec2 frag_uv;
+in vec3 v_world_pos;
+in vec3 v_normal;
+in vec3 v_tangent;
+in vec2 v_uv;
 uniform sampler2D albedo;
+uniform sampler2D normal_map;
+uniform sampler2D roughness_map;
+uniform sampler2D metalness_map;
 uniform vec3 light_dir;
+uniform vec3 camera_pos;
+uniform float uTextureEnabled;
+uniform float uNormalEnabled;
 out vec4 color;
 void main()
 {
-    vec3 base = texture(albedo, frag_uv).rgb;
-    vec3 n = normalize(world_normal);
-    float diffuse = max(dot(n, normalize(light_dir)), 0.0);
-    vec3 lit = base * (0.25 + 0.75 * diffuse);
-    color = vec4(lit, 1.0);
+    vec3 n = normalize(v_normal);
+    vec3 t = v_tangent - n * dot(n, v_tangent);
+    t = length(t) > 1e-5 ? normalize(t) : normalize(cross(n, vec3(0.0, 1.0, 0.0)));
+    vec3 b = cross(n, t);
+    vec3 sampled = uTextureEnabled > 0.5 ? texture(albedo, v_uv).rgb : vec3(0.6);
+    vec3 nm = uNormalEnabled > 0.5 ? texture(normal_map, v_uv).xyz * 2.0 - 1.0 : vec3(0.0, 0.0, 1.0);
+    vec3 N = normalize(t * nm.x + b * nm.y + n * nm.z);
+    float rough = clamp(texture(roughness_map, v_uv).r, 0.05, 1.0);
+    float metal = texture(metalness_map, v_uv).r;
+    vec3 V = normalize(camera_pos - v_world_pos);
+    vec3 L = normalize(light_dir);
+    vec3 H = normalize(L + V);
+    float ndl = max(dot(N, L), 0.0);
+    float spec = pow(max(dot(N, H), 0.0), mix(96.0, 8.0, rough));
+    vec3 diffuse_color = sampled * (1.0 - metal);
+    vec3 spec_color = mix(vec3(0.04), sampled, metal);
+    vec3 L2 = normalize(vec3(-L.x, 0.35, -L.z));
+    float ndl2 = max(dot(N, L2), 0.0);
+    vec3 linear = diffuse_color * (0.32 + 0.55 * ndl + 0.13 * ndl2)
+                + spec_color * spec * (0.6 - 0.45 * rough)
+                + sampled * 0.04;
+    color = vec4(pow(linear, vec3(1.0 / 2.2)), 1.0);
+}
+)GLSL";
+
+const char* kLineVertexShader = R"GLSL(
+#version 330 core
+layout(location = 0) in vec3 position;
+uniform mat4 mvp;
+void main()
+{
+    gl_Position = mvp * vec4(position, 1.0);
+}
+)GLSL";
+
+const char* kLineFragmentShader = R"GLSL(
+#version 330 core
+uniform vec4 line_color;
+out vec4 color;
+void main()
+{
+    color = line_color;
 }
 )GLSL";
 
@@ -317,83 +211,107 @@ s2_resource* load_resource(const std::vector<s2_asset_source*>& sources, const c
     return nullptr;
 }
 
-GLuint make_texture(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
-                    const char* material_path, uint32_t mip_level = 0)
+GLuint make_solid_texture(const GlFunctions& gl, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
-    GLuint texture_id = 0;
-    gl.gen_textures(1, &texture_id);
-    glBindTexture(GL_TEXTURE_2D, texture_id);
+    GLuint id = 0;
+    gl.gen_textures(1, &id);
+    glBindTexture(GL_TEXTURE_2D, id);
+    const uint8_t pixel[4] = {r, g, b, a};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return id;
+}
 
-    auto set_fallback = [&] {
-        const uint8_t grey[4] = {128, 128, 128, 255};
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, grey);
-    };
+#ifndef GL_SRGB8_ALPHA8
+#define GL_SRGB8_ALPHA8 0x8C43
+#endif
 
-    if (material_path == nullptr || material_path[0] == '\0') {
-        set_fallback();
-        return texture_id;
-    }
-
-    s2_resource* material_resource = load_resource(sources, material_path, "material");
-    if (material_resource == nullptr) {
-        set_fallback();
-        return texture_id;
-    }
-
+// Loads one material texture parameter; returns `fallback` when absent or
+// undecodable. Albedo uploads as sRGB, data textures stay linear.
+GLuint make_param_texture(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
+                          s2_material* material, const char* parameter, bool srgb, uint32_t mip_level,
+                          GLuint fallback)
+{
+    const char* path = nullptr;
     s2_error error{};
-    s2_material* material = nullptr;
-    bool have_color = false;
-    const char* color_path = nullptr;
-    if (s2_material_from_resource(material_resource, &material, &error) == S2_OK) {
-        have_color = s2_material_find_texture_param(material, "g_tColor", &color_path, &error) == S2_OK;
-    } else {
-        std::fprintf(stderr, "warning: material '%s' not usable: %s\n", material_path, error.message);
+    if (material == nullptr ||
+        s2_material_find_texture_param(material, parameter, &path, &error) != S2_OK || path == nullptr ||
+        path[0] == '\0') {
+        return fallback;
     }
-
-    if (have_color && color_path != nullptr && color_path[0] != '\0') {
-        s2_resource* texture_resource = load_resource(sources, color_path, "texture");
-        if (texture_resource != nullptr) {
-            s2_texture* texture = nullptr;
-            if (s2_texture_from_resource(texture_resource, &texture, &error) == S2_OK) {
-                const uint32_t mip_count = s2_texture_mip_count(texture);
-                const uint32_t mip = mip_count > 0 ? std::min(mip_level, mip_count - 1) : 0;
-                s2_buffer pixels{};
-                if (s2_texture_decode_rgba8(texture, mip, &pixels, &error) == S2_OK) {
-                    const GLsizei mip_width =
-                        static_cast<GLsizei>(std::max(1u, s2_texture_width(texture) >> mip));
-                    const GLsizei mip_height =
-                        static_cast<GLsizei>(std::max(1u, s2_texture_height(texture) >> mip));
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, mip_width, mip_height, 0, GL_RGBA,
-                                 GL_UNSIGNED_BYTE, pixels.data);
-                    gl.generate_mipmap(GL_TEXTURE_2D);
-                    s2_buffer_free(&pixels);
-                } else {
-                    std::fprintf(stderr, "warning: cannot decode texture '%s': %s\n", color_path, error.message);
-                    set_fallback();
-                }
-                s2_texture_free(texture);
-            } else {
-                set_fallback();
-            }
-            s2_resource_release(texture_resource);
+    s2_resource* texture_resource = load_resource(sources, path, "texture");
+    if (texture_resource == nullptr) {
+        return fallback;
+    }
+    GLuint texture_id = 0;
+    s2_texture* texture = nullptr;
+    if (s2_texture_from_resource(texture_resource, &texture, &error) == S2_OK) {
+        const uint32_t mip_count = s2_texture_mip_count(texture);
+        const uint32_t mip = mip_count > 0 ? std::min(mip_level, mip_count - 1) : 0;
+        s2_buffer pixels{};
+        uint32_t width = 0;
+        uint32_t height = 0;
+        if (s2_texture_decode_rgba8_ex(texture, mip, &pixels, &width, &height, &error) == S2_OK) {
+            gl.gen_textures(1, &texture_id);
+            glBindTexture(GL_TEXTURE_2D, texture_id);
+            glTexImage2D(GL_TEXTURE_2D, 0, srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                         static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, pixels.data);
+            gl.generate_mipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            s2_buffer_free(&pixels);
         } else {
-            set_fallback();
+            std::fprintf(stderr, "warning: cannot decode texture '%s': %s\n", path, error.message);
         }
-    } else {
-        set_fallback();
+        s2_texture_free(texture);
     }
-
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    s2_material_free(material);
-    s2_resource_release(material_resource);
+    s2_resource_release(texture_resource);
+    if (texture_id == 0) {
+        return fallback;
+    }
     return texture_id;
 }
 
-GLuint compile_program(const GlFunctions& gl)
+MaterialTextures make_material_textures(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
+                                        const char* material_path, uint32_t mip_level = 0)
+{
+    MaterialTextures result;
+    result.albedo = make_solid_texture(gl, 128, 128, 128, 255);
+    result.normal = make_solid_texture(gl, 128, 128, 255, 255);
+    result.roughness = make_solid_texture(gl, 180, 180, 180, 255);
+    result.metalness = make_solid_texture(gl, 0, 0, 0, 255);
+
+    if (material_path == nullptr || material_path[0] == '\0') {
+        return result;
+    }
+    s2_resource* material_resource = load_resource(sources, material_path, "material");
+    if (material_resource == nullptr) {
+        return result;
+    }
+    s2_material* material = nullptr;
+    s2_error error{};
+    if (s2_material_from_resource(material_resource, &material, &error) == S2_OK) {
+        result.albedo = make_param_texture(gl, sources, material, "g_tColor", true, mip_level, result.albedo);
+        result.normal = make_param_texture(gl, sources, material, "g_tNormal", false, mip_level, result.normal);
+        result.roughness =
+            make_param_texture(gl, sources, material, "g_tRoughness", false, mip_level, result.roughness);
+        result.metalness =
+            make_param_texture(gl, sources, material, "g_tMetalness", false, mip_level, result.metalness);
+        s2_material_free(material);
+    } else {
+        std::fprintf(stderr, "warning: material '%s' not usable: %s\n", material_path, error.message);
+    }
+    s2_resource_release(material_resource);
+    return result;
+}
+
+GLuint compile_program_from(const GlFunctions& gl, const char* vertex_source, const char* fragment_source)
 {
     auto compile = [&](GLenum type, const char* source, const char* name) -> GLuint {
         GLuint shader = gl.create_shader(type);
@@ -411,8 +329,8 @@ GLuint compile_program(const GlFunctions& gl)
         return shader;
     };
 
-    GLuint vertex = compile(GL_VERTEX_SHADER, kVertexShader, "vertex");
-    GLuint fragment = compile(GL_FRAGMENT_SHADER, kFragmentShader, "fragment");
+    GLuint vertex = compile(GL_VERTEX_SHADER, vertex_source, "vertex");
+    GLuint fragment = compile(GL_FRAGMENT_SHADER, fragment_source, "fragment");
     GLuint program = gl.create_program();
     gl.attach_shader(program, vertex);
     gl.attach_shader(program, fragment);
@@ -429,6 +347,11 @@ GLuint compile_program(const GlFunctions& gl)
     gl.delete_shader(vertex);
     gl.delete_shader(fragment);
     return program;
+}
+
+GLuint compile_program(const GlFunctions& gl)
+{
+    return compile_program_from(gl, kVertexShader, kFragmentShader);
 }
 
 bool write_screenshot(GLuint program, int width, int height, const char* path)
@@ -488,7 +411,19 @@ int main(int argc, char** argv)
     std::string ag2_path;
     std::vector<std::pair<std::string, float>> flex_specs;
     std::string map_name;
+    bool list_clips = false;
+    bool list_sequences = false;
     int64_t map_limit = -1;
+    int width = 1280;
+    int height = 800;
+    bool hud_override = false;
+
+    const std::string usage =
+        std::string("usage: ") + argv[0] +
+        " [--vpk pak01_dir.vpk] [--screenshot out.png] [--width W] [--height H] [--hud] "
+        "[--wireframe] [--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
+        "[--sequence NAME --pose P0 --pose1 P1] [--root-motion] "
+        "[model | --map NAME [--map-limit N]]\n";
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -525,19 +460,27 @@ int main(int argc, char** argv)
             if (eq != std::string::npos) {
                 flex_specs.emplace_back(spec.substr(0, eq), static_cast<float>(std::atof(spec.c_str() + eq + 1)));
             }
+        } else if (arg == "--list-clips") {
+            list_clips = true;
+        } else if (arg == "--list-sequences") {
+            list_sequences = true;
         } else if (arg == "--map" && i + 1 < argc) {
             map_name = argv[++i];
         } else if (arg == "--map-limit" && i + 1 < argc) {
             map_limit = std::atoll(argv[++i]);
+        } else if (arg == "--width" && i + 1 < argc) {
+            width = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--height" && i + 1 < argc) {
+            height = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--hud") {
+            hud_override = true;
+        } else if (arg == "--help") {
+            std::fputs(usage.c_str(), stdout);
+            return 0;
         } else if (!arg.empty() && arg[0] != '-') {
             model_path = arg;
         } else {
-            std::fprintf(stderr,
-                         "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
-                         "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
-                         "[--sequence NAME --pose P0 --pose1 P1] [--root-motion] "
-                         "[model | --map NAME [--map-limit N]]\n",
-                         argv[0]);
+            std::fputs(usage.c_str(), stderr);
             return 2;
         }
     }
@@ -554,6 +497,17 @@ int main(int argc, char** argv)
     s2_asset_source* map_source = nullptr;
     std::vector<s2_asset_source*> texture_sources{source};
     uint32_t texture_mip = 0;
+
+    bool textures_enabled = true;
+    bool normal_mapping_enabled = true;
+    bool show_grid = true;
+    uint32_t lod_level = 0;
+    uint32_t lod_level_count = 1;
+    uint64_t group_mask = 0;
+    bool show_skeleton = false;
+    bool show_entities = false;
+    bool show_hud = screenshot == nullptr || hud_override;
+    bool show_help = false;
 
     struct PreparedMesh {
         s2_mesh_view view{};
@@ -613,10 +567,6 @@ int main(int argc, char** argv)
                 if (s2_map_mesh_at(map, mesh_base + j, &view, &instance_index, &error) != S2_OK) {
                     continue;
                 }
-                const bool lod_ok = view.lod_mask == 0 || (view.lod_mask & 1ull) != 0;
-                if (!lod_ok) {
-                    continue;
-                }
                 PreparedMesh item;
                 item.view = view;
                 item.matrix = multiply(source_to_y_up(), instance_mat);
@@ -641,29 +591,9 @@ int main(int argc, char** argv)
 
         const size_t mesh_count = s2_model_mesh_count(model);
         std::printf("model '%s': %zu meshes\n", model_path.c_str(), mesh_count);
-
-        const uint64_t default_group_mask = s2_model_default_mesh_group_mask(model);
-        std::vector<size_t> selected;
+        group_mask = s2_model_default_mesh_group_mask(model);
+        lod_level_count = s2_model_lod_level_count(model);
         for (size_t i = 0; i < mesh_count; ++i) {
-            s2_mesh_view view{};
-            if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
-                continue;
-            }
-            const bool lod_ok = s2_model_mesh_in_lod(model, view.mesh_index, 0);
-            const bool group_ok =
-                view.mesh_group_mask == 0 || (view.mesh_group_mask & default_group_mask) != 0;
-            if (lod_ok && group_ok) {
-                selected.push_back(i);
-            }
-        }
-        if (selected.empty()) {
-            for (size_t i = 0; i < mesh_count; ++i) {
-                selected.push_back(i);
-            }
-        }
-        std::printf("rendering %zu of %zu meshes (LOD 0, default mesh groups)\n", selected.size(),
-                    mesh_count);
-        for (size_t i : selected) {
             PreparedMesh item;
             if (s2_model_mesh_at(model, i, &item.view, &error) == S2_OK) {
                 item.matrix = source_to_y_up();
@@ -697,8 +627,6 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    const int width = 1280;
-    const int height = 800;
     XSetWindowAttributes window_attrs{};
     window_attrs.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
                               PointerMotionMask | StructureNotifyMask;
@@ -709,8 +637,10 @@ int main(int argc, char** argv)
     XMapWindow(display, window);
     XStoreName(display, window, "s2viewer");
 
-    static int visual_attribs[] = {GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 24, GLX_RED_SIZE, 8,
-                                   GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None};
+    static int visual_attribs[] = {GLX_RGBA,          GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE,   24,
+                                   GLX_RED_SIZE,      8,                GLX_GREEN_SIZE,   8,
+                                   GLX_BLUE_SIZE,     8,                GLX_SAMPLE_BUFFERS, 1,
+                                   GLX_SAMPLES,       4,                None};
     XVisualInfo* visual = glXChooseVisual(display, DefaultScreen(display), visual_attribs);
     if (visual == nullptr) {
         std::fprintf(stderr, "no suitable GLX visual\n");
@@ -724,7 +654,14 @@ int main(int argc, char** argv)
 
     GlFunctions gl;
     gl.load();
+    Ui ui;
+    ui.init(gl);
     GLuint program = compile_program(gl);
+    GLuint line_program = compile_program_from(gl, kLineVertexShader, kLineFragmentShader);
+    const GLint loc_line_mvp = gl.get_uniform_location(line_program, "mvp");
+    const GLint loc_line_color = gl.get_uniform_location(line_program, "line_color");
+
+
 
     std::vector<std::pair<size_t, float>> active_flexes;
     if (!flex_specs.empty() && model != nullptr) {
@@ -751,7 +688,7 @@ int main(int argc, char** argv)
         }
     }
 
-    std::map<std::string, GLuint> texture_cache;
+    std::map<std::string, MaterialTextures> texture_cache;
     Scene scene;
     for (int c = 0; c < 3; ++c) {
         scene.center[c] = (overall_min[c] + overall_max[c]) * 0.5f;
@@ -770,9 +707,52 @@ int main(int argc, char** argv)
         gpu.model_matrix = prepared[pi].matrix;
         gpu.index_count = view.index_count;
         gpu.material = view.material_path != nullptr ? view.material_path : "";
+        gpu.lod_mask = view.lod_mask;
+        gpu.group_mask = view.mesh_group_mask;
+        for (int c = 0; c < 3; ++c) {
+            gpu.bounds_min[c] = view.bounds_min[c];
+            gpu.bounds_max[c] = view.bounds_max[c];
+        }
+
+        // Per-vertex tangents accumulated from triangles (needed for
+        // normal mapping; the mesh API exposes normals and UVs only).
+        std::vector<viewer::Vec3> tangent_sum(view.vertex_count, viewer::Vec3{0, 0, 0});
+        std::vector<viewer::Vec3> bitangent_sum(view.vertex_count, viewer::Vec3{0, 0, 0});
+        for (size_t k = 0; k + 2 < view.index_count; k += 3) {
+            const uint32_t i0 = view.indices[k];
+            const uint32_t i1 = view.indices[k + 1];
+            const uint32_t i2 = view.indices[k + 2];
+            if (i0 >= view.vertex_count || i1 >= view.vertex_count || i2 >= view.vertex_count) {
+                continue;
+            }
+            const viewer::Vec3 p0{view.positions[i0 * 3 + 0], view.positions[i0 * 3 + 1], view.positions[i0 * 3 + 2]};
+            const viewer::Vec3 p1{view.positions[i1 * 3 + 0], view.positions[i1 * 3 + 1], view.positions[i1 * 3 + 2]};
+            const viewer::Vec3 p2{view.positions[i2 * 3 + 0], view.positions[i2 * 3 + 1], view.positions[i2 * 3 + 2]};
+            if (view.uvs == nullptr) {
+                continue;
+            }
+            const float u0 = view.uvs[i0 * 2], v0 = view.uvs[i0 * 2 + 1];
+            const float u1 = view.uvs[i1 * 2], v1 = view.uvs[i1 * 2 + 1];
+            const float u2 = view.uvs[i2 * 2], v2 = view.uvs[i2 * 2 + 1];
+            const viewer::Vec3 e1 = p1 - p0;
+            const viewer::Vec3 e2 = p2 - p0;
+            const float du1 = u1 - u0, dv1 = v1 - v0;
+            const float du2 = u2 - u0, dv2 = v2 - v0;
+            const float determinant = du1 * dv2 - du2 * dv1;
+            if (std::fabs(determinant) < 1e-8f) {
+                continue;
+            }
+            const float r = 1.0f / determinant;
+            const viewer::Vec3 tangent = (e1 * dv2 - e2 * dv1) * r;
+            const viewer::Vec3 bitangent = (e2 * du1 - e1 * du2) * r;
+            for (uint32_t index : {i0, i1, i2}) {
+                tangent_sum[index] = tangent_sum[index] + tangent;
+                bitangent_sum[index] = bitangent_sum[index] + bitangent;
+            }
+        }
 
         std::vector<float> interleaved;
-        interleaved.reserve(view.vertex_count * 16);
+        interleaved.reserve(view.vertex_count * 20);
         for (size_t v = 0; v < view.vertex_count; ++v) {
             float px = view.positions[v * 3 + 0];
             float py = view.positions[v * 3 + 1];
@@ -824,6 +804,21 @@ int main(int argc, char** argv)
                 interleaved.push_back(0.0f);
                 interleaved.push_back(0.0f);
             }
+            viewer::Vec3 n = viewer::Vec3{0, 0, 1};
+            if (view.normals != nullptr) {
+                n = viewer::Vec3{view.normals[v * 3 + 0], view.normals[v * 3 + 1], view.normals[v * 3 + 2]};
+            }
+            viewer::Vec3 t = tangent_sum[v] - n * viewer::dot(n, tangent_sum[v]);
+            if (viewer::length(t) < 1e-6f) {
+                const viewer::Vec3 helper = std::fabs(n.z) > 0.9f ? viewer::Vec3{1, 0, 0} : viewer::Vec3{0, 0, 1};
+                t = viewer::cross(helper, n);
+            }
+            t = viewer::normalize(t);
+            const float handedness = viewer::dot(viewer::cross(n, t), bitangent_sum[v]) < 0.0f ? -1.0f : 1.0f;
+            interleaved.push_back(t.x);
+            interleaved.push_back(t.y);
+            interleaved.push_back(t.z);
+            interleaved.push_back(handedness);
         }
 
         gl.gen_vertex_arrays(1, &gpu.vao);
@@ -837,7 +832,7 @@ int main(int argc, char** argv)
         gl.buffer_data(GL_ELEMENT_ARRAY_BUFFER,
                        static_cast<GLsizeiptr>(view.index_count * sizeof(uint32_t)), view.indices, GL_STATIC_DRAW);
 
-        const GLsizei stride = static_cast<GLsizei>(sizeof(float) * 16);
+        const GLsizei stride = static_cast<GLsizei>(sizeof(float) * 20);
         gl.vertex_attrib_pointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer(1, 3, GL_FLOAT, GL_FALSE, stride,
@@ -852,19 +847,66 @@ int main(int argc, char** argv)
         gl.vertex_attrib_pointer(4, 4, GL_FLOAT, GL_FALSE, stride,
                                  reinterpret_cast<const void*>(sizeof(float) * 12));
         gl.enable_vertex_attrib_array(4);
+        gl.vertex_attrib_pointer(5, 4, GL_FLOAT, GL_FALSE, stride,
+                                 reinterpret_cast<const void*>(sizeof(float) * 16));
+        gl.enable_vertex_attrib_array(5);
         gl.bind_vertex_array(0);
 
-        auto [it, inserted] = texture_cache.try_emplace(gpu.material, 0);
+        auto [it, inserted] = texture_cache.try_emplace(gpu.material, MaterialTextures{});
         if (inserted) {
-            it->second = make_texture(gl, texture_sources, gpu.material.c_str(), texture_mip);
+            it->second = make_material_textures(gl, texture_sources, gpu.material.c_str(), texture_mip);
         }
-        gpu.texture = it->second;
+        gpu.textures = it->second;
         scene.meshes.push_back(gpu);
         std::printf("mesh %zu: %zu vertices, %zu indices, material '%s'\n", i, view.vertex_count,
                     view.index_count, gpu.material.c_str());
     }
 
+    // Ground grid: lines on the model's lowest Y plane, sized to the scene.
+    GLuint grid_vao = 0;
+    GLuint grid_vbo = 0;
+    GLsizei grid_vertex_count = 0;
+    {
+        float step = 1.0f;
+        while (step * 40.0f < scene.radius * 4.0f) {
+            step *= 10.0f;
+        }
+        while (step * 40.0f > scene.radius * 40.0f) {
+            step *= 0.1f;
+        }
+        const float extent = step * 10.0f;
+        const float y = overall_min[1];
+        std::vector<float> vertices;
+        for (int i = -10; i <= 10; ++i) {
+            const float offset = static_cast<float>(i) * step;
+            vertices.insert(vertices.end(), {-extent, y, offset, extent, y, offset});
+            vertices.insert(vertices.end(), {offset, y, -extent, offset, y, extent});
+        }
+        grid_vertex_count = static_cast<GLsizei>(vertices.size() / 3);
+        gl.gen_vertex_arrays(1, &grid_vao);
+        gl.bind_vertex_array(grid_vao);
+        gl.gen_buffers(1, &grid_vbo);
+        gl.bind_buffer(GL_ARRAY_BUFFER, grid_vbo);
+        gl.buffer_data(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+                       vertices.data(), GL_STATIC_DRAW);
+        gl.vertex_attrib_pointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        gl.enable_vertex_attrib_array(0);
+        gl.bind_vertex_array(0);
+    }
+
+    // Reusable dynamic line buffer for overlays (skeleton, entity markers).
+    GLuint overlay_vao = 0;
+    GLuint overlay_vbo = 0;
+    gl.gen_vertex_arrays(1, &overlay_vao);
+    gl.bind_vertex_array(overlay_vao);
+    gl.gen_buffers(1, &overlay_vbo);
+    gl.bind_buffer(GL_ARRAY_BUFFER, overlay_vbo);
+    gl.vertex_attrib_pointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    gl.enable_vertex_attrib_array(0);
+    gl.bind_vertex_array(0);
+
     glEnable(GL_DEPTH_TEST);
+    glEnable(GL_MULTISAMPLE);
     glClearColor(32.0f / 255.0f, 34.0f / 255.0f, 40.0f / 255.0f, 1.0f);
     if (wireframe) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
@@ -874,6 +916,12 @@ int main(int argc, char** argv)
     const GLint loc_view = gl.get_uniform_location(program, "view");
     const GLint loc_projection = gl.get_uniform_location(program, "projection");
     const GLint loc_albedo = gl.get_uniform_location(program, "albedo");
+    const GLint loc_normal_map = gl.get_uniform_location(program, "normal_map");
+    const GLint loc_roughness_map = gl.get_uniform_location(program, "roughness_map");
+    const GLint loc_metalness_map = gl.get_uniform_location(program, "metalness_map");
+    const GLint loc_camera_pos = gl.get_uniform_location(program, "camera_pos");
+    const GLint loc_texture_enabled = gl.get_uniform_location(program, "uTextureEnabled");
+    const GLint loc_normal_enabled = gl.get_uniform_location(program, "uNormalEnabled");
     const GLint loc_light = gl.get_uniform_location(program, "light_dir");
     const GLint loc_bones = gl.get_uniform_location(program, "uBones[0]");
     const GLint loc_root = gl.get_uniform_location(program, "uRootOffset");
@@ -882,114 +930,164 @@ int main(int argc, char** argv)
     // source Y axis through the origin so skinning is visibly exercised.
     const size_t bone_count = s2_model_bone_count(model);
     std::vector<Mat4> bone_skin(bone_count, identity());
+    std::vector<Mat4> bone_world(bone_count, identity());
+    std::vector<int32_t> bone_parents(bone_count, -1);
+    for (size_t bi = 0; bi < bone_count; ++bi) {
+        s2_bone_view bone_view{};
+        if (s2_model_bone_at(model, bi, &bone_view, &error) == S2_OK) {
+            bone_parents[bi] = bone_view.parent_index;
+            Mat4 inv_bind{};
+            std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
+            bone_world[bi] = viewer::invert_affine(inv_bind);
+        }
+    }
     if (bone_skin.empty()) {
         bone_skin.push_back(identity()); // unskinned geometry samples bone 0
+    }
+    if (bone_world.empty()) {
+        bone_world.push_back(identity());
     }
     if (bone_count > 256) {
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
     float root_offset[3] = {0, 0, 0};
-    bool clip_sampled = false;
-    auto apply_root_motion = [&](s2_animation* animation_handle, size_t clip_index) {
-        if (!root_motion || animation_handle == nullptr) {
-            return;
-        }
-        float position[3] = {0, 0, 0};
-        float rotation[4] = {0, 0, 0, 1};
-        s2_error rm_error{};
-        if (s2_animation_root_motion_delta(animation_handle, clip_index, 0.0f, clip_time, position,
-                                          rotation, &rm_error) == S2_OK) {
-            for (int c = 0; c < 3; ++c) {
-                root_offset[c] = position[c];
-            }
-            std::printf("root motion: (%.3f, %.3f, %.3f)\n", position[0], position[1], position[2]);
-        }
-    };
-    if ((clip_requested || sequence_requested || !ag2_path.empty()) && model != nullptr) {
+
+    struct Playback {
         s2_animation* animation = nullptr;
+        bool active = false;
+        bool sequence_mode = false;
+        size_t index = 0;
+        std::string label;
+        float time = 0.0f;
+        float speed = 1.0f;
+        bool playing = true;
+        float pose0 = 0.0f;
+        float pose1 = 0.0f;
+    } playback;
+    playback.time = clip_time;
+    playback.pose0 = pose0;
+    playback.pose1 = pose1;
+
+    std::vector<std::string> clip_names;
+    std::vector<std::string> sequence_names;
+    if ((clip_requested || sequence_requested || !ag2_path.empty() || list_clips || list_sequences) &&
+        model != nullptr) {
         const s2_result animation_result =
-            !ag2_path.empty() ? s2_animation_from_ag2_clip(source, ag2_path.c_str(), model, &animation, &error)
-                              : s2_animation_from_model(model, &animation, &error);
+            !ag2_path.empty()
+                ? s2_animation_from_ag2_clip(source, ag2_path.c_str(), model, &playback.animation, &error)
+                : s2_animation_from_model(model, &playback.animation, &error);
         if (animation_result == S2_OK) {
-            bool sampling_handled = false;
-            if (sequence_requested) {
-                sampling_handled = true;
-                size_t seq_index = static_cast<size_t>(-1);
-                for (size_t si = 0; si < s2_animation_sequence_count(animation); ++si) {
-                    s2_sequence_view sequence_view{};
-                    if (s2_animation_sequence_view_at(animation, si, &sequence_view, &error) == S2_OK &&
-                        sequence_view.name != nullptr && sequence_name == sequence_view.name) {
-                        seq_index = si;
-                        break;
-                    }
-                }
-                if (seq_index == static_cast<size_t>(-1)) {
-                    std::fprintf(stderr, "warning: sequence '%s' not found\n", sequence_name.c_str());
-                } else {
-                    std::vector<float> world(bone_count * 16);
-                    if (s2_animation_sample_sequence(animation, seq_index, clip_time, pose0, pose1,
-                                                     world.data(), world.size(), &error) == S2_OK) {
-                        std::printf("sampling sequence '%s' at %.3fs pose=(%.3f, %.3f)\n",
-                                    sequence_name.c_str(), clip_time, pose0, pose1);
-                        for (size_t bi = 0; bi < bone_count; ++bi) {
-                            s2_bone_view bone_view{};
-                            s2_model_bone_at(model, bi, &bone_view, &error);
-                            Mat4 world_mat{};
-                            std::memcpy(world_mat.data(), world.data() + bi * 16, sizeof(Mat4));
-                            Mat4 inv_bind{};
-                            std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
-                            bone_skin[bi] = multiply(world_mat, inv_bind);
-                        }
-                        clip_sampled = true;
-                    } else {
-                        std::fprintf(stderr, "sequence sample failed: %s\n", error.message);
-                    }
-                }
+            const size_t animation_bones = s2_animation_bone_count(playback.animation);
+            if (animation_bones != bone_count) {
+                std::fprintf(stderr,
+                             "warning: animation has %zu bones but the model has %zu; the pose may be wrong\n",
+                             animation_bones, bone_count);
             }
-            if (!clip_sampled && !sampling_handled) {
-            size_t clip_index = static_cast<size_t>(-1);
-            std::string resolved_clip_name;
-            const size_t clip_count = s2_animation_clip_count(animation);
-            for (size_t ci = 0; ci < clip_count; ++ci) {
+            for (size_t ci = 0; ci < s2_animation_clip_count(playback.animation); ++ci) {
                 const char* name = nullptr;
-                if (s2_animation_clip_info(animation, ci, &name, nullptr, nullptr, nullptr, &error) == S2_OK &&
-                    name != nullptr && (clip_name.empty() || clip_name == name)) {
-                    clip_index = ci;
-                    resolved_clip_name = name;
-                    break;
+                if (s2_animation_clip_info(playback.animation, ci, &name, nullptr, nullptr, nullptr, &error) == S2_OK &&
+                    name != nullptr) {
+                    clip_names.emplace_back(name);
                 }
             }
-            if (clip_index != static_cast<size_t>(-1)) {
-                std::vector<float> world(bone_count * 16);
-                if (s2_animation_sample(animation, clip_index, clip_time, world.data(), world.size(),
-                                        &error) == S2_OK) {
-                    std::printf("sampling clip '%s' at %.3fs\n", resolved_clip_name.c_str(), clip_time);
-                    for (size_t bi = 0; bi < bone_count; ++bi) {
-                        s2_bone_view bone_view{};
-                        s2_model_bone_at(model, bi, &bone_view, &error);
-                        Mat4 world_mat{};
-                        std::memcpy(world_mat.data(), world.data() + bi * 16, sizeof(Mat4));
-                        Mat4 inv_bind{};
-                        std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
-                        bone_skin[bi] = multiply(world_mat, inv_bind);
-                    }
-                    clip_sampled = true;
-                    apply_root_motion(animation, clip_index);
+            for (size_t si = 0; si < s2_animation_sequence_count(playback.animation); ++si) {
+                s2_sequence_view sequence_view{};
+                if (s2_animation_sequence_view_at(playback.animation, si, &sequence_view, &error) == S2_OK &&
+                    sequence_view.name != nullptr) {
+                    sequence_names.emplace_back(sequence_view.name);
+                }
+            }
+            playback.active = true;
+            playback.sequence_mode = sequence_requested;
+            if (playback.sequence_mode) {
+                const auto it = std::find(sequence_names.begin(), sequence_names.end(), sequence_name);
+                if (it == sequence_names.end()) {
+                    std::fprintf(stderr, "warning: sequence '%s' not found; using the first\n",
+                                 sequence_name.c_str());
                 } else {
-                    std::fprintf(stderr, "clip sample failed: %s\n", error.message);
+                    playback.index = static_cast<size_t>(it - sequence_names.begin());
+                }
+                if (!sequence_names.empty()) {
+                    playback.label = sequence_names[playback.index];
+                }
+            } else {
+                const auto it = std::find(clip_names.begin(), clip_names.end(), clip_name);
+                if (!clip_name.empty() && it == clip_names.end()) {
+                    std::fprintf(stderr, "warning: clip '%s' not found; using the first\n", clip_name.c_str());
+                } else if (it != clip_names.end()) {
+                    playback.index = static_cast<size_t>(it - clip_names.begin());
+                }
+                if (!clip_names.empty()) {
+                    playback.label = clip_names[playback.index];
                 }
             }
-            if (clip_index == static_cast<size_t>(-1)) {
-                std::fprintf(stderr, "warning: clip '%s' not found; rendering bind pose\n",
-                             clip_name.c_str());
-            }
-            }
-            s2_animation_free(animation);
+            std::printf("animation: %zu clips, %zu sequences%s%s\n", clip_names.size(),
+                        sequence_names.size(), playback.label.empty() ? "" : ", selected '",
+                        playback.label.empty() ? "" : (playback.label + "'").c_str());
         } else {
             std::fprintf(stderr, "animation load failed: %s\n", error.message);
         }
     }
-    if (!clip_sampled && pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
+
+    if (list_clips) {
+        for (const std::string& name : clip_names) {
+            std::printf("%s\n", name.c_str());
+        }
+        s2_animation_free(playback.animation);
+        cleanup();
+        return 0;
+    }
+    if (list_sequences) {
+        for (const std::string& name : sequence_names) {
+            std::printf("%s\n", name.c_str());
+        }
+        s2_animation_free(playback.animation);
+        cleanup();
+        return 0;
+    }
+
+    // Samples the active animation at its current time into the skinning
+    // matrices (and root-motion offset).
+    auto sample_to_skin = [&] {
+        if (!playback.active) {
+            return;
+        }
+        std::vector<float> world(bone_count * 16);
+        const s2_result result =
+            playback.sequence_mode
+                ? s2_animation_sample_sequence(playback.animation, playback.index, playback.time,
+                                               playback.pose0, playback.pose1, world.data(), world.size(),
+                                               &error)
+                : s2_animation_sample(playback.animation, playback.index, playback.time, world.data(),
+                                      world.size(), &error);
+        if (result != S2_OK) {
+            return;
+        }
+        for (size_t bi = 0; bi < bone_count; ++bi) {
+            s2_bone_view bone_view{};
+            s2_model_bone_at(model, bi, &bone_view, &error);
+            Mat4 world_mat{};
+            std::memcpy(world_mat.data(), world.data() + bi * 16, sizeof(Mat4));
+            Mat4 inv_bind{};
+            std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
+            bone_skin[bi] = multiply(world_mat, inv_bind);
+            bone_world[bi] = world_mat;
+        }
+        if (!playback.sequence_mode && root_motion) {
+            float position[3] = {0, 0, 0};
+            float rotation[4] = {0, 0, 0, 1};
+            if (s2_animation_root_motion_delta(playback.animation, playback.index, 0.0f, playback.time,
+                                              position, rotation, &error) == S2_OK) {
+                for (int c = 0; c < 3; ++c) {
+                    root_offset[c] = position[c];
+                }
+            }
+        }
+    };
+
+    if (playback.active) {
+        sample_to_skin();
+    } else if (pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
         const float angle = pose_angle_deg * 3.14159265f / 180.0f;
         const float c = std::cos(angle);
         const float sn = std::sin(angle);
@@ -1004,12 +1102,18 @@ int main(int argc, char** argv)
 
     gl.use_program(program);
     gl.uniform1i(loc_albedo, 0);
+    gl.uniform1i(loc_normal_map, 1);
+    gl.uniform1i(loc_roughness_map, 2);
+    gl.uniform1i(loc_metalness_map, 3);
     const float light_dir[3] = {0.4f, 0.8f, 0.6f};
     gl.uniform3f(loc_light, light_dir[0], light_dir[1], light_dir[2]);
 
-    float yaw = 0.35f;
-    float pitch = 0.22f;
-    float distance = scene.radius * 2.1f;
+    Camera camera;
+    camera.set_bounds(viewer::Bounds{
+        {overall_min[0], overall_min[1], overall_min[2]},
+        {overall_max[0], overall_max[1], overall_max[2]},
+    });
+    camera.reset();
     int current_width = width;
     int current_height = height;
     bool dragging = false;
@@ -1017,21 +1121,15 @@ int main(int argc, char** argv)
     int last_y = 0;
 
     auto render_frame = [&](bool swap_buffers = true) {
+        sample_to_skin();
         glViewport(0, 0, current_width, current_height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         const float aspect = current_height > 0
                                  ? static_cast<float>(current_width) / static_cast<float>(current_height)
                                  : 1.0f;
-        const Mat4 projection = perspective(0.785398f, aspect, std::max(0.01f, distance * 0.01f),
-                                            distance * 20.0f + scene.radius * 10.0f);
-        const float eye[3] = {
-            scene.center[0] + distance * std::cos(pitch) * std::sin(yaw),
-            scene.center[1] + distance * std::sin(pitch),
-            scene.center[2] + distance * std::cos(pitch) * std::cos(yaw),
-        };
-        const float up[3] = {0.0f, 1.0f, 0.0f};
-        const Mat4 view = look_at(eye, scene.center, up);
+        const Mat4 projection = camera.projection(aspect);
+        const Mat4 view = camera.view();
         gl.use_program(program);
         if (loc_root >= 0) {
             gl.uniform3f(loc_root, root_offset[0], root_offset[1], root_offset[2]);
@@ -1044,15 +1142,169 @@ int main(int argc, char** argv)
 
         gl.uniform_matrix4fv(loc_view, 1, GL_FALSE, view.data());
         gl.uniform_matrix4fv(loc_projection, 1, GL_FALSE, projection.data());
+        if (loc_camera_pos >= 0) {
+            const viewer::Vec3 eye = camera.eye();
+            gl.uniform3f(loc_camera_pos, eye.x, eye.y, eye.z);
+        }
+        if (loc_texture_enabled >= 0) {
+            gl.uniform1f(loc_texture_enabled, textures_enabled ? 1.0f : 0.0f);
+        }
+        if (loc_normal_enabled >= 0) {
+            gl.uniform1f(loc_normal_enabled, normal_mapping_enabled ? 1.0f : 0.0f);
+        }
 
         gl.active_texture(GL_TEXTURE0);
+        const viewer::Frustum frustum =
+            viewer::Frustum::from_view_projection(viewer::multiply(projection, view));
         for (const GpuMesh& mesh : scene.meshes) {
+            const bool lod_ok = mesh.lod_mask == 0 || ((mesh.lod_mask >> lod_level) & 1ull) != 0;
+            const bool group_ok = mesh.group_mask == 0 || (mesh.group_mask & group_mask) != 0;
+            if (!lod_ok || !group_ok) {
+                continue;
+            }
+            viewer::Vec3 world_min{1e30f, 1e30f, 1e30f};
+            viewer::Vec3 world_max{-1e30f, -1e30f, -1e30f};
+            for (int corner = 0; corner < 8; ++corner) {
+                const viewer::Vec3 p{
+                    (corner & 1) != 0 ? mesh.bounds_max[0] : mesh.bounds_min[0],
+                    (corner & 2) != 0 ? mesh.bounds_max[1] : mesh.bounds_min[1],
+                    (corner & 4) != 0 ? mesh.bounds_max[2] : mesh.bounds_min[2],
+                };
+                const viewer::Vec3 transformed = viewer::transform_point(mesh.model_matrix, p);
+                world_min.x = std::min(world_min.x, transformed.x);
+                world_min.y = std::min(world_min.y, transformed.y);
+                world_min.z = std::min(world_min.z, transformed.z);
+                world_max.x = std::max(world_max.x, transformed.x);
+                world_max.y = std::max(world_max.y, transformed.y);
+                world_max.z = std::max(world_max.z, transformed.z);
+            }
+            if (!frustum.contains_aabb(world_min, world_max)) {
+                continue;
+            }
             gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, mesh.model_matrix.data());
-            glBindTexture(GL_TEXTURE_2D, mesh.texture);
+            glBindTexture(GL_TEXTURE_2D, mesh.textures.albedo);
+            gl.active_texture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, mesh.textures.normal);
+            gl.active_texture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, mesh.textures.roughness);
+            gl.active_texture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, mesh.textures.metalness);
+            gl.active_texture(GL_TEXTURE0);
             gl.bind_vertex_array(mesh.vao);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.index_count), GL_UNSIGNED_INT, nullptr);
         }
         gl.bind_vertex_array(0);
+
+        if (show_grid) {
+            gl.use_program(line_program);
+            const Mat4 mvp = viewer::multiply(projection, view);
+            gl.uniform_matrix4fv(loc_line_mvp, 1, GL_FALSE, mvp.data());
+            gl.uniform4f(loc_line_color, 0.28f, 0.30f, 0.34f, 1.0f);
+            gl.bind_vertex_array(grid_vao);
+            gl.draw_arrays(GL_LINES, 0, grid_vertex_count);
+            gl.bind_vertex_array(0);
+            gl.use_program(program);
+        }
+
+        const auto draw_overlay_lines = [&](const std::vector<float>& vertices, float r, float g, float b) {
+            if (vertices.empty()) {
+                return;
+            }
+            gl.use_program(line_program);
+            const Mat4 mvp = viewer::multiply(viewer::multiply(projection, view), source_to_y_up());
+            gl.uniform_matrix4fv(loc_line_mvp, 1, GL_FALSE, mvp.data());
+            gl.uniform4f(loc_line_color, r, g, b, 1.0f);
+            gl.bind_vertex_array(overlay_vao);
+            gl.bind_buffer(GL_ARRAY_BUFFER, overlay_vbo);
+            gl.buffer_data(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+                           vertices.data(), GL_DYNAMIC_DRAW);
+            gl.draw_arrays(GL_LINES, 0, static_cast<GLsizei>(vertices.size() / 3));
+            gl.bind_vertex_array(0);
+            gl.use_program(program);
+        };
+
+        if (show_skeleton && model != nullptr) {
+            std::vector<float> lines;
+            for (size_t bi = 0; bi < bone_world.size(); ++bi) {
+                const int32_t parent = bone_parents[bi];
+                if (parent < 0 || static_cast<size_t>(parent) >= bone_world.size()) {
+                    continue;
+                }
+                const Mat4& bone_mat = bone_world[bi];
+                const Mat4& parent_mat = bone_world[static_cast<size_t>(parent)];
+                lines.insert(lines.end(), {parent_mat[12], parent_mat[13], parent_mat[14],
+                                           bone_mat[12], bone_mat[13], bone_mat[14]});
+            }
+            draw_overlay_lines(lines, 1.0f, 0.55f, 0.1f);
+        }
+        if (show_entities && map != nullptr) {
+            std::vector<float> lines;
+            const float cross_size = std::max(scene.radius * 0.004f, 0.5f);
+            for (size_t ei = 0; ei < s2_map_entity_count(map); ++ei) {
+                s2_entity_view entity{};
+                if (s2_map_entity_at(map, ei, &entity, &error) != S2_OK) {
+                    continue;
+                }
+                const float x = entity.origin[0];
+                const float y = entity.origin[1];
+                const float z = entity.origin[2];
+                lines.insert(lines.end(), {x - cross_size, y, z, x + cross_size, y, z});
+                lines.insert(lines.end(), {x, y - cross_size, z, x, y + cross_size, z});
+                lines.insert(lines.end(), {x, y, z - cross_size, x, y, z + cross_size});
+            }
+            draw_overlay_lines(lines, 0.2f, 0.8f, 1.0f);
+        }
+        if (show_hud) {
+            ui.begin(current_width, current_height);
+            std::string asset_label = map != nullptr ? "map " + map_name : model_path;
+            const size_t slash = asset_label.find_last_of('/');
+            if (slash != std::string::npos) {
+                asset_label = asset_label.substr(slash + 1);
+            }
+            char status[512];
+            if (playback.active) {
+                std::snprintf(status, sizeof(status),
+                              "%s  |  %s %s  %.2fs  %.2fx  |  lod %u  group 0x%llx",
+                              asset_label.c_str(), playback.sequence_mode ? "seq" : "clip",
+                              playback.label.c_str(), playback.time, playback.speed, lod_level,
+                              static_cast<unsigned long long>(group_mask));
+            } else {
+                std::snprintf(status, sizeof(status), "%s  |  lod %u  group 0x%llx",
+                              asset_label.c_str(), lod_level,
+                              static_cast<unsigned long long>(group_mask));
+            }
+            ui.panel(8, 8, 780, 34, 0.03f, 0.04f, 0.05f, 0.7f);
+            ui.text(14, 15, status, 0.92f, 0.93f, 0.95f, 1.6f);
+
+            const char* help_lines[] = {
+                "h: toggle help",
+                "mouse drag: orbit / look",
+                "wheel: zoom",
+                "f: fly / orbit camera",
+                "space: play / pause",
+                "n / p: next / previous clip",
+                "[ / ]: playback speed",
+                ", / .: step one frame",
+                "w: wireframe",
+                "t: textures    m: normal maps",
+                "d: grid    b: skeleton    e: entities",
+                "l / L: LOD down / up",
+                "g: mesh group mask",
+                "q / esc: quit",
+            };
+            const int help_count = static_cast<int>(sizeof(help_lines) / sizeof(help_lines[0]));
+            if (show_help) {
+                ui.panel(8, 50, 400, static_cast<float>(help_count) * 20.0f + 14.0f, 0.03f, 0.04f,
+                         0.05f, 0.85f);
+                for (int line = 0; line < help_count; ++line) {
+                    ui.text(16, 58 + static_cast<float>(line) * 20.0f, help_lines[line], 0.85f, 0.87f,
+                            0.9f, 1.4f);
+                }
+            } else {
+                ui.text(14, 52, "h: help", 0.6f, 0.62f, 0.66f, 1.4f);
+            }
+            ui.end();
+        }
         if (swap_buffers) {
             glXSwapBuffers(display, window);
         }
@@ -1071,7 +1323,25 @@ int main(int argc, char** argv)
     }
 
     bool running = true;
+    auto last_tick = std::chrono::steady_clock::now();
     while (running) {
+        if (XPending(display) == 0) {
+            if (playback.active && playback.playing) {
+                const auto now = std::chrono::steady_clock::now();
+                const float dt = std::chrono::duration<float>(now - last_tick).count();
+                last_tick = now;
+                playback.time += dt * playback.speed;
+                render_frame();
+                continue;
+            }
+            last_tick = std::chrono::steady_clock::now();
+            fd_set read_fds;
+            FD_ZERO(&read_fds);
+            FD_SET(ConnectionNumber(display), &read_fds);
+            timeval timeout{0, 16000}; // ~60 Hz responsiveness without busy waiting
+            (void)select(ConnectionNumber(display) + 1, &read_fds, nullptr, nullptr, &timeout);
+            continue;
+        }
         XEvent event;
         XNextEvent(display, &event);
         switch (event.type) {
@@ -1089,10 +1359,10 @@ int main(int argc, char** argv)
                 last_x = event.xbutton.x;
                 last_y = event.xbutton.y;
             } else if (event.xbutton.button == Button4) {
-                distance *= 0.9f;
+                camera.zoom(0.9f);
                 render_frame();
             } else if (event.xbutton.button == Button5) {
-                distance *= 1.1f;
+                camera.zoom(1.1f);
                 render_frame();
             }
             break;
@@ -1103,9 +1373,13 @@ int main(int argc, char** argv)
             break;
         case MotionNotify:
             if (dragging) {
-                yaw += static_cast<float>(event.xmotion.x - last_x) * 0.01f;
-                pitch += static_cast<float>(event.xmotion.y - last_y) * 0.01f;
-                pitch = std::clamp(pitch, -1.4f, 1.4f);
+                if (camera.mode() == Camera::Mode::Fly) {
+                    camera.fly_look(static_cast<float>(event.xmotion.x - last_x),
+                                    static_cast<float>(event.xmotion.y - last_y));
+                } else {
+                    camera.orbit_drag(static_cast<float>(event.xmotion.x - last_x),
+                                      static_cast<float>(event.xmotion.y - last_y));
+                }
                 last_x = event.xmotion.x;
                 last_y = event.xmotion.y;
                 render_frame();
@@ -1115,7 +1389,64 @@ int main(int argc, char** argv)
             const KeySym key = XLookupKeysym(&event.xkey, 0);
             if (key == XK_Escape || key == XK_q) {
                 running = false;
+            } else if (key == XK_space && playback.active) {
+                playback.playing = !playback.playing;
+                std::printf("%s playback\n", playback.playing ? "resumed" : "paused");
+            } else if ((key == XK_n || key == XK_p) && playback.active) {
+                const std::vector<std::string>& names =
+                    playback.sequence_mode ? sequence_names : clip_names;
+                if (!names.empty()) {
+                    const int64_t count = static_cast<int64_t>(names.size());
+                    int64_t next = static_cast<int64_t>(playback.index) + (key == XK_n ? 1 : -1);
+                    next = ((next % count) + count) % count;
+                    playback.index = static_cast<size_t>(next);
+                    playback.label = names[playback.index];
+                    playback.time = 0.0f;
+                    std::printf("clip: %s\n", playback.label.c_str());
+                }
+            } else if (key == XK_bracketleft || key == XK_bracketright) {
+                playback.speed = std::clamp(playback.speed * (key == XK_bracketright ? 1.5f : 1.0f / 1.5f),
+                                           0.1f, 10.0f);
+                std::printf("speed: %.2fx\n", playback.speed);
+            } else if ((key == XK_comma || key == XK_period) && playback.active) {
+                playback.playing = false;
+                playback.time = std::max(0.0f, playback.time + (key == XK_period ? 1.0f : -1.0f) / 30.0f);
+                std::printf("time: %.3fs\n", playback.time);
+            } else if (key == XK_f) {
+                camera.toggle_mode();
+                std::printf("camera: %s\n", camera.mode() == Camera::Mode::Fly ? "fly" : "orbit");
+            } else if (key == XK_w) {
+                wireframe = !wireframe;
+                glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+            } else if (key == XK_t) {
+                textures_enabled = !textures_enabled;
+            } else if (key == XK_m) {
+                normal_mapping_enabled = !normal_mapping_enabled;
+            } else if (key == XK_d) {
+                show_grid = !show_grid;
+            } else if (key == XK_b) {
+                show_skeleton = !show_skeleton;
+            } else if (key == XK_e) {
+                show_entities = !show_entities;
+            } else if (key == XK_l || key == XK_L) {
+                if (lod_level_count > 1) {
+                    if (key == XK_l) {
+                        lod_level = (lod_level + 1) % lod_level_count;
+                    } else {
+                        lod_level = (lod_level + lod_level_count - 1) % lod_level_count;
+                    }
+                    std::printf("LOD level: %u\n", lod_level);
+                }
+            } else if (key == XK_h) {
+                show_help = !show_help;
+            } else if (key == XK_g) {
+                if (group_mask != 0) {
+                    const uint64_t next = group_mask << 1;
+                    group_mask = next == 0 ? 1 : next;
+                }
+                std::printf("mesh group mask: 0x%llx\n", static_cast<unsigned long long>(group_mask));
             }
+            render_frame();
             break;
         }
         default:

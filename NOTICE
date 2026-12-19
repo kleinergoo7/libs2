@@ -42,6 +42,10 @@ stb_image / stb_image_write (MIT / public domain)
   screenshot PNG writing.
   https://github.com/nothings/stb
 
+stb_easy_font (public domain)
+  Copyright (c) 2015 Sean Barrett. Bitmap text quads for the viewer HUD.
+  https://github.com/nothings/stb
+
 zstd (BSD-2-Clause / GPLv2)
   Used as a system library; not vendored.
   https://github.com/facebook/zstd

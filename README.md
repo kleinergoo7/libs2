@@ -60,11 +60,20 @@ committed to this repository.**
 ./build/tools/s2viewer            # AK-47 from the default CS2 install
 ./build/tools/s2viewer --screenshot /tmp/ak47.png
 ./build/tools/s2viewer --vpk path/to/pak01_dir.vpk models/example.vmdl
+./build/tools/s2viewer --map de_dust2 --width 1600 --height 900
 ./build/tools/s2viewer --wireframe
 ```
 
-Drag to orbit, mouse wheel to zoom, `Esc`/`q` to quit. Screenshot mode renders
-one frame headlessly and exits — used for validation.
+Drag to orbit, mouse wheel to zoom, `Esc`/`q` to quit. `--width`/`--height`
+size the window (and the screenshot), and `--hud` forces the HUD into
+screenshots. Screenshot mode renders one frame headlessly and exits — used for
+validation.
+
+Runtime keys: `h` toggles the help overlay, `f` switches between orbit and fly
+cameras, `space` plays/pauses animation, `n`/`p` cycle clips, `[`/`]` change
+speed, `,`/`.` step one frame, `w` wireframe, `t` textures, `m` normal maps,
+`d` grid, `b` skeleton, `e` entity markers, `l`/`L` step LODs and `g` cycles
+mesh groups.
 
 ## Inspector
 
