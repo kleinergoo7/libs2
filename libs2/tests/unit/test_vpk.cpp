@@ -56,6 +56,7 @@ TEST_CASE("VPK v2 reads chunk archives, embedded data and preload bytes")
     REQUIRE(s2_vpk_open(dir.c_str(), &handle.vpk, &error) == S2_OK);
     CHECK(s2_vpk_version(handle.vpk) == 2);
     CHECK(s2_vpk_entry_count(handle.vpk) == 4);
+    CHECK(s2_vpk_archive_count(handle.vpk) == 3); // archives 0, 1 and 2
 
     SUBCASE("case-insensitive lookup and read")
     {

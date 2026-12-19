@@ -252,6 +252,12 @@ std::string make_anim_text()
                         { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1, 3] }
                     ]
                 }
+                m_eventArray = [
+                    { m_sEventName = "footstep" m_nFrame = 1 m_flCycle = 0.5 m_flDuration = 0.1 m_sOptions = "opt" }
+                ]
+                m_activityArray = [
+                    { m_name = "ACT_FAST" m_nActivity = 42 m_nFlags = 1 m_nWeight = 3 }
+                ]
             },
             {
                 m_name = "test2"
@@ -524,6 +530,27 @@ TEST_CASE("synthetic animation samples position and scale channels")
         REQUIRE(capture.values.size() == 1);
         CHECK(capture.values[0].second == doctest::Approx(0.375f)); // halfway 0.25 -> 0.5
     }
+
+    {
+        REQUIRE(s2_animation_event_count(animation.animation, 0) == 1);
+        s2_animation_event_view event{};
+        REQUIRE(s2_animation_event_at(animation.animation, 0, 0, &event, &error) == S2_OK);
+        REQUIRE(event.name != nullptr);
+        CHECK(std::string(event.name) == "footstep");
+        CHECK(event.frame == 1);
+        CHECK(event.cycle == doctest::Approx(0.5f));
+        REQUIRE(event.options != nullptr);
+        CHECK(std::string(event.options) == "opt");
+
+        REQUIRE(s2_animation_activity_count(animation.animation, 0) == 1);
+        s2_animation_activity_view activity{};
+        REQUIRE(s2_animation_activity_at(animation.animation, 0, 0, &activity, &error) == S2_OK);
+        REQUIRE(activity.name != nullptr);
+        CHECK(std::string(activity.name) == "ACT_FAST");
+        CHECK(activity.activity == 42);
+        CHECK(activity.weight == 3);
+        CHECK(s2_animation_event_at(animation.animation, 0, 9, &event, &error) == S2_ERR_BOUNDS);
+    }
     CHECK(s2_animation_bone_count(animation.animation) == 2);
 
     const char* name = nullptr;
@@ -671,6 +698,18 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
         ]
         m_compressedPoseData = )KV3") + pose_blob + R"KV3(
         m_compressedPoseOffsets = [0, 4, 8]
+        m_floatCurveIDs = ["curve_a"]
+        m_floatCurveDefs = [
+            { m_range = { m_flRangeStart = 0 m_flRangeLength = 1 } m_bIsStatic = false }
+        ]
+        m_compressedFloatCurveData = [32768]
+        m_compressedFloatCurveOffsets = [0]
+        m_syncTrack = {
+            m_syncEvents = [
+                { m_ID = "walk" m_startTime = { m_flValue = 0.25 } m_duration = { m_flValue = 0.5 } }
+            ]
+            m_nStartEventOffset = 0
+        }
         m_rootMotion = {
             m_nNumFrames = 2
             m_transforms = [
@@ -744,6 +783,26 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
     REQUIRE(s2_animation_sample(animation.animation, 0, 5.0f, world.data(), world.size(), &error) == S2_OK);
     CHECK(world[16 + 12] == doctest::Approx(1.0f));
     CHECK(world[16 + 0] == doctest::Approx(1.5f));
+
+    SUBCASE("float curves and sync events")
+    {
+        REQUIRE(s2_animation_float_curve_count(animation.animation, 0) == 1);
+        s2_float_curve_view curve{};
+        REQUIRE(s2_animation_float_curve_at(animation.animation, 0, 0, &curve, &error) == S2_OK);
+        REQUIRE(curve.name != nullptr);
+        CHECK(std::string(curve.name) == "curve_a");
+        REQUIRE(curve.value_count == 2);
+        CHECK(curve.values[0] == doctest::Approx(32768.0f / 65535.0f));
+        CHECK(curve.values[1] == doctest::Approx(0.0f));
+
+        REQUIRE(s2_animation_sync_event_count(animation.animation, 0) == 1);
+        s2_sync_event_view sync{};
+        REQUIRE(s2_animation_sync_event_at(animation.animation, 0, 0, &sync, &error) == S2_OK);
+        REQUIRE(sync.id != nullptr);
+        CHECK(std::string(sync.id) == "walk");
+        CHECK(sync.start_time == doctest::Approx(0.25f));
+        CHECK(sync.duration == doctest::Approx(0.5f));
+    }
 
     SUBCASE("root motion samples and deltas")
     {

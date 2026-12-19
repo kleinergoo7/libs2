@@ -4,6 +4,7 @@
 #include "core/core_internal.h"
 
 #include <algorithm>
+#include <set>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -257,6 +258,15 @@ void VpkFile::parse_tree(const std::vector<uint8_t>& tree)
             }
         }
     }
+
+    std::set<uint16_t> archives;
+    for (const auto& [path, entry] : entries_) {
+        (void)path;
+        if (entry.archive_index != kDirectoryArchiveIndex) {
+            archives.insert(entry.archive_index);
+        }
+    }
+    archive_count_ = static_cast<uint32_t>(archives.size());
 }
 
 const Entry* VpkFile::find(std::string_view path) const

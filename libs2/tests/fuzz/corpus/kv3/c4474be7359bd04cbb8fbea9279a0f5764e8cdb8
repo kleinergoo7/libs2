@@ -1,0 +1,1 @@
+{ a = 1 b = [1, 2] c = resource:"x.vmat_c" enabled = true missing = null }

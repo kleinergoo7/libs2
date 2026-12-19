@@ -374,6 +374,11 @@ TEST_CASE("CS2 chicken walk clip carries root motion")
                                            &error) == S2_OK);
     MESSAGE("chick walk root motion: (" << position[0] << ", " << position[1] << ", " << position[2] << ")");
     CHECK(std::fabs(position[0]) > 1.0f);
+
+    REQUIRE(s2_animation_sync_event_count(animation.animation, 0) == 1);
+    s2_sync_event_view sync{};
+    REQUIRE(s2_animation_sync_event_at(animation.animation, 0, 0, &sync, &error) == S2_OK);
+    CHECK(sync.duration == doctest::Approx(1.0f));
 }
 
 TEST_CASE("CS2 FBI animation drives morph channels")

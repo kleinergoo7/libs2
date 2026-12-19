@@ -38,6 +38,7 @@ TEST_CASE("CS2 pak01 directory opens and serves real assets")
     REQUIRE(s2_vpk_open(pak.c_str(), &handle.vpk, &error) == S2_OK);
     CHECK(s2_vpk_version(handle.vpk) == 2);
     CHECK(s2_vpk_entry_count(handle.vpk) > 100000);
+    CHECK(s2_vpk_archive_count(handle.vpk) > 500);
 
     SUBCASE("a real model reads back with the recorded size")
     {

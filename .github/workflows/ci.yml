@@ -85,9 +85,21 @@ jobs:
       - name: Build fuzzers
         run: cmake --build build --target kv3_fuzz resource_fuzz
       - name: Fuzz KV3 for 30 seconds
-        run: ./build/libs2/tests/kv3_fuzz -max_total_time=30 -artifact_prefix=kv3-
+        run: |
+          ./build/libs2/tests/kv3_fuzz libs2/tests/fuzz/corpus/kv3 \
+            -dict=libs2/tests/fuzz/kv3.dict -max_total_time=30 -artifact_prefix=kv3-
       - name: Fuzz resources for 30 seconds
-        run: ./build/libs2/tests/resource_fuzz -max_total_time=30 -artifact_prefix=resource-
+        run: |
+          ./build/libs2/tests/resource_fuzz libs2/tests/fuzz/corpus/resource \
+            -dict=libs2/tests/fuzz/resource.dict -max_total_time=30 -artifact_prefix=resource-
+      - name: Upload fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            kv3-*
+            resource-*
 
   o3de-adapter-option:
     runs-on: ubuntu-latest

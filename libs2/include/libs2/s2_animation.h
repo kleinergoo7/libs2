@@ -80,6 +80,56 @@ S2_API s2_result s2_animation_sample_morph_values(const s2_animation* animation,
                                            s2_animation_morph_value_callback callback, void* user,
                                            s2_error* error);
 
+/* Clip metadata. Legacy (ANIM) clips carry events and activities;
+ * AnimGraph2 clips carry float curves and sync events. Accessors return 0 or
+ * S2_ERR_NOT_FOUND for the other kind. */
+typedef struct s2_animation_event_view {
+    const char* name; /* borrowed */
+    int32_t frame;
+    int32_t end_frame; /* -1 when the event has no window */
+    float cycle;
+    float duration;
+    const char* options; /* borrowed, may be empty */
+} s2_animation_event_view;
+
+S2_API size_t s2_animation_event_count(const s2_animation* animation, size_t clip_index);
+S2_API s2_result s2_animation_event_at(const s2_animation* animation, size_t clip_index,
+                                      size_t event_index, s2_animation_event_view* out, s2_error* error);
+
+typedef struct s2_animation_activity_view {
+    const char* name; /* borrowed */
+    int32_t activity;
+    int32_t flags;
+    int32_t weight;
+} s2_animation_activity_view;
+
+S2_API size_t s2_animation_activity_count(const s2_animation* animation, size_t clip_index);
+S2_API s2_result s2_animation_activity_at(const s2_animation* animation, size_t clip_index,
+                                         size_t activity_index, s2_animation_activity_view* out,
+                                         s2_error* error);
+
+typedef struct s2_float_curve_view {
+    const char* name;     /* borrowed */
+    const float* values;  /* borrowed, one per frame */
+    size_t value_count;
+} s2_float_curve_view;
+
+S2_API size_t s2_animation_float_curve_count(const s2_animation* animation, size_t clip_index);
+S2_API s2_result s2_animation_float_curve_at(const s2_animation* animation, size_t clip_index,
+                                            size_t curve_index, s2_float_curve_view* out,
+                                            s2_error* error);
+
+typedef struct s2_sync_event_view {
+    const char* id; /* borrowed */
+    float start_time;
+    float duration;
+} s2_sync_event_view;
+
+S2_API size_t s2_animation_sync_event_count(const s2_animation* animation, size_t clip_index);
+S2_API s2_result s2_animation_sync_event_at(const s2_animation* animation, size_t clip_index,
+                                           size_t event_index, s2_sync_event_view* out,
+                                           s2_error* error);
+
 /* Samples a sequence: blends its referenced clips by fetch weights at the
  * given pose parameters, then applies its bone mask over the bind pose. */
 S2_API s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t index, float time, float pose0,

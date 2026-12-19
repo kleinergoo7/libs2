@@ -24,7 +24,8 @@ cmake -S . -B build-shared -G Ninja -DBUILD_SHARED_LIBS=ON
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_C_COMPILER=clang -DLIBS2_BUILD_FUZZERS=ON -DLIBS2_BUILD_VIEWER=OFF
 cmake --build build-fuzz --target kv3_fuzz resource_fuzz
-./build-fuzz/libs2/tests/kv3_fuzz -max_total_time=30
+./build-fuzz/libs2/tests/kv3_fuzz libs2/tests/fuzz/corpus/kv3 \
+  -dict=libs2/tests/fuzz/kv3.dict -max_total_time=30
 ```
 
 ThreadSanitizer is also supported by configuring with

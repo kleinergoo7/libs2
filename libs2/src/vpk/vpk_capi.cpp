@@ -59,6 +59,15 @@ uint32_t s2_vpk_version(const s2_vpk* vpk)
     }
 }
 
+uint32_t s2_vpk_archive_count(const s2_vpk* vpk)
+{
+    try {
+        return check_handle(vpk)->file->archive_count();
+    } catch (...) {
+        return 0;
+    }
+}
+
 size_t s2_vpk_entry_count(const s2_vpk* vpk)
 {
     try {

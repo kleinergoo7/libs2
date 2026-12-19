@@ -389,8 +389,21 @@ struct Ag2Track {
     bool scale_static = true;
 };
 
+struct Ag2FloatCurve {
+    std::string name;
+    std::vector<float> values;
+};
+
+struct Ag2SyncEvent {
+    std::string id;
+    float start_time = 0.0f;
+    float duration = 0.0f;
+};
+
 struct Ag2Clip {
     std::vector<Ag2Track> tracks;
+    std::vector<Ag2FloatCurve> float_curves;
+    std::vector<Ag2SyncEvent> sync_events;
     std::vector<LocalBone> root_motion;
     int32_t root_motion_frames = 0;
     std::vector<uint8_t> pose_data;
@@ -400,8 +413,26 @@ struct Ag2Clip {
     bool additive = false;
 };
 
+struct ClipEvent {
+    std::string name;
+    int32_t frame = 0;
+    int32_t end_frame = -1;
+    float cycle = 0.0f;
+    float duration = 0.0f;
+    std::string options;
+};
+
+struct ClipActivity {
+    std::string name;
+    int32_t activity = 0;
+    int32_t flags = 0;
+    int32_t weight = 0;
+};
+
 struct Clip {
     std::string name;
+    std::vector<ClipEvent> events;
+    std::vector<ClipActivity> activities;
     int64_t ag2_index = -1; // >=0: AnimGraph2 clip instead of legacy segments
     float fps = 0.0f;
     int32_t frame_count = 0;
@@ -803,6 +834,63 @@ Ag2Clip parse_ag2_clip(s2_kv3* document, const s2_kv3_value& root)
         if (const auto v = kv_get(document, setting, "m_bIsScaleStatic")) track.scale_static = kv_bool(*v);
         ag2.tracks.push_back(track);
     }
+
+    const auto curve_ids = kv_array(document, kv_get(document, root, "m_floatCurveIDs"));
+    if (!curve_ids.empty()) {
+        const auto curve_defs = kv_array(document, kv_get(document, root, "m_floatCurveDefs"));
+        std::vector<int32_t> curve_data;
+        for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_compressedFloatCurveData"))) {
+            curve_data.push_back(static_cast<int32_t>(kv_int(item)));
+        }
+        std::vector<int32_t> curve_offsets;
+        for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_compressedFloatCurveOffsets"))) {
+            curve_offsets.push_back(static_cast<int32_t>(kv_int(item)));
+        }
+        const size_t frame_count = static_cast<size_t>(std::max<int32_t>(ag2.frame_count, 0));
+        int32_t dynamic_rank = 0;
+        for (size_t c = 0; c < curve_ids.size(); ++c) {
+            Ag2FloatCurve curve;
+            curve.name = kv_string(curve_ids[c]);
+            float range_start = 0.0f;
+            float range_length = 0.0f;
+            bool is_static = false;
+            if (c < curve_defs.size()) {
+                if (const auto range = kv_get(document, curve_defs[c], "m_range")) {
+                    if (const auto v = kv_get(document, *range, "m_flRangeStart")) range_start = kv_float(*v);
+                    if (const auto v = kv_get(document, *range, "m_flRangeLength")) range_length = kv_float(*v);
+                }
+                if (const auto v = kv_get(document, curve_defs[c], "m_bIsStatic")) is_static = kv_bool(*v);
+            }
+            curve.values.assign(frame_count, range_start);
+            if (!is_static) {
+                const size_t decodable = std::min(frame_count, curve_offsets.size());
+                for (size_t f = 0; f < decodable; ++f) {
+                    const int64_t sample_index = static_cast<int64_t>(curve_offsets[f]) + dynamic_rank;
+                    if (sample_index < 0 || sample_index >= static_cast<int64_t>(curve_data.size())) {
+                        continue;
+                    }
+                    const float unorm = static_cast<float>(static_cast<uint16_t>(curve_data[static_cast<size_t>(sample_index)])) / 65535.0f;
+                    curve.values[f] = unorm * range_length + range_start;
+                }
+                ++dynamic_rank;
+            }
+            ag2.float_curves.push_back(std::move(curve));
+        }
+    }
+
+    if (const auto sync = kv_get(document, root, "m_syncTrack")) {
+        for (s2_kv3_value event : kv_array(document, kv_get(document, *sync, "m_syncEvents"))) {
+            Ag2SyncEvent parsed;
+            if (const auto v = kv_get(document, event, "m_ID")) parsed.id = kv_string(*v);
+            if (const auto v = kv_get(document, event, "m_startTime")) {
+                if (const auto x = kv_get(document, *v, "m_flValue")) parsed.start_time = kv_float(*x);
+            }
+            if (const auto v = kv_get(document, event, "m_duration")) {
+                if (const auto x = kv_get(document, *v, "m_flValue")) parsed.duration = kv_float(*x);
+            }
+            ag2.sync_events.push_back(std::move(parsed));
+        }
+    }
     return ag2;
 }
 
@@ -1081,6 +1169,24 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
                     block.segments.push_back(kv_int(seg));
                 }
                 clip.blocks.push_back(std::move(block));
+            }
+            for (s2_kv3_value event_value : kv_array(anim, kv_get(anim, anim_value, "m_eventArray"))) {
+                ClipEvent event;
+                if (const auto v = kv_get(anim, event_value, "m_sEventName")) event.name = kv_string(*v);
+                if (const auto v = kv_get(anim, event_value, "m_nFrame")) event.frame = static_cast<int32_t>(kv_int(*v));
+                if (const auto v = kv_get(anim, event_value, "m_nEndFrame")) event.end_frame = static_cast<int32_t>(kv_int(*v));
+                if (const auto v = kv_get(anim, event_value, "m_flCycle")) event.cycle = kv_float(*v);
+                if (const auto v = kv_get(anim, event_value, "m_flDuration")) event.duration = kv_float(*v);
+                if (const auto v = kv_get(anim, event_value, "m_sOptions")) event.options = kv_string(*v);
+                clip.events.push_back(std::move(event));
+            }
+            for (s2_kv3_value activity_value : kv_array(anim, kv_get(anim, anim_value, "m_activityArray"))) {
+                ClipActivity activity;
+                if (const auto v = kv_get(anim, activity_value, "m_name")) activity.name = kv_string(*v);
+                if (const auto v = kv_get(anim, activity_value, "m_nActivity")) activity.activity = static_cast<int32_t>(kv_int(*v));
+                if (const auto v = kv_get(anim, activity_value, "m_nFlags")) activity.flags = static_cast<int32_t>(kv_int(*v));
+                if (const auto v = kv_get(anim, activity_value, "m_nWeight")) activity.weight = static_cast<int32_t>(kv_int(*v));
+                clip.activities.push_back(std::move(activity));
             }
             animation->clips.push_back(std::move(clip));
         }
@@ -2002,6 +2108,146 @@ s2_result s2_animation_sample_morph_values(const s2_animation* animation, size_t
         for (const auto& [name, value] : sample_data_values(handle, handle->clips[clip_index], time)) {
             callback(name.c_str(), value, user);
         }
+    });
+}
+
+namespace {
+
+const Clip& clip_at(const s2_animation* handle, size_t clip_index)
+{
+    if (clip_index >= handle->clips.size()) {
+        s2::fail(S2_ERR_BOUNDS, "animation clip index out of range");
+    }
+    return handle->clips[clip_index];
+}
+
+const Ag2Clip* ag2_at(const s2_animation* handle, const Clip& clip)
+{
+    return clip.ag2_index >= 0 ? &handle->ag2_clips[static_cast<size_t>(clip.ag2_index)] : nullptr;
+}
+
+} // namespace
+
+size_t s2_animation_event_count(const s2_animation* animation, size_t clip_index)
+{
+    try {
+        const s2_animation* handle = check_handle(animation);
+        return clip_at(handle, clip_index).events.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_animation_event_at(const s2_animation* animation, size_t clip_index, size_t event_index,
+                                s2_animation_event_view* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "event access requires an output view");
+        }
+        const Clip& clip = clip_at(handle, clip_index);
+        if (event_index >= clip.events.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation event index out of range");
+        }
+        const ClipEvent& event = clip.events[event_index];
+        out->name = event.name.c_str();
+        out->frame = event.frame;
+        out->end_frame = event.end_frame;
+        out->cycle = event.cycle;
+        out->duration = event.duration;
+        out->options = event.options.c_str();
+    });
+}
+
+size_t s2_animation_activity_count(const s2_animation* animation, size_t clip_index)
+{
+    try {
+        const s2_animation* handle = check_handle(animation);
+        return clip_at(handle, clip_index).activities.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_animation_activity_at(const s2_animation* animation, size_t clip_index,
+                                   size_t activity_index, s2_animation_activity_view* out,
+                                   s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "activity access requires an output view");
+        }
+        const Clip& clip = clip_at(handle, clip_index);
+        if (activity_index >= clip.activities.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation activity index out of range");
+        }
+        const ClipActivity& activity = clip.activities[activity_index];
+        out->name = activity.name.c_str();
+        out->activity = activity.activity;
+        out->flags = activity.flags;
+        out->weight = activity.weight;
+    });
+}
+
+size_t s2_animation_float_curve_count(const s2_animation* animation, size_t clip_index)
+{
+    try {
+        const s2_animation* handle = check_handle(animation);
+        const Ag2Clip* ag2 = ag2_at(handle, clip_at(handle, clip_index));
+        return ag2 != nullptr ? ag2->float_curves.size() : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_animation_float_curve_at(const s2_animation* animation, size_t clip_index,
+                                      size_t curve_index, s2_float_curve_view* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "float curve access requires an output view");
+        }
+        const Ag2Clip* ag2 = ag2_at(handle, clip_at(handle, clip_index));
+        if (ag2 == nullptr || curve_index >= ag2->float_curves.size()) {
+            s2::fail(S2_ERR_BOUNDS, "float curve index out of range");
+        }
+        const Ag2FloatCurve& curve = ag2->float_curves[curve_index];
+        out->name = curve.name.c_str();
+        out->values = curve.values.data();
+        out->value_count = curve.values.size();
+    });
+}
+
+size_t s2_animation_sync_event_count(const s2_animation* animation, size_t clip_index)
+{
+    try {
+        const s2_animation* handle = check_handle(animation);
+        const Ag2Clip* ag2 = ag2_at(handle, clip_at(handle, clip_index));
+        return ag2 != nullptr ? ag2->sync_events.size() : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_animation_sync_event_at(const s2_animation* animation, size_t clip_index,
+                                     size_t event_index, s2_sync_event_view* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "sync event access requires an output view");
+        }
+        const Ag2Clip* ag2 = ag2_at(handle, clip_at(handle, clip_index));
+        if (ag2 == nullptr || event_index >= ag2->sync_events.size()) {
+            s2::fail(S2_ERR_BOUNDS, "sync event index out of range");
+        }
+        const Ag2SyncEvent& event = ag2->sync_events[event_index];
+        out->id = event.id.c_str();
+        out->start_time = event.start_time;
+        out->duration = event.duration;
     });
 }
 

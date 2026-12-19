@@ -1,0 +1,9 @@
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32a06d} format:generic:version{3151320d-9c1f-4d3b-9d38-74a0f2b4e0e6} -->
+{
+    // comment
+    name = "hello\nworld"
+    list = [1, 2, 3,]
+    nested = { blob = #[de ad be ef] multi = """line1
+line2
+""" }
+}

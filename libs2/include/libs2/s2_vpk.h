@@ -39,6 +39,9 @@ S2_API void s2_vpk_close(s2_vpk* vpk);
 S2_API uint32_t s2_vpk_version(const s2_vpk* vpk);
 S2_API size_t s2_vpk_entry_count(const s2_vpk* vpk);
 
+/* Number of distinct chunk archives referenced by the directory file. */
+S2_API uint32_t s2_vpk_archive_count(const s2_vpk* vpk);
+
 /* Looks up an entry. Paths are case-insensitive and accept '/' or '\\'. */
 S2_API s2_result s2_vpk_find_entry(const s2_vpk* vpk, const char* path, s2_vpk_entry_info* out, s2_error* error);
 

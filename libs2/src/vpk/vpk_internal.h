@@ -88,6 +88,8 @@ public:
 
     [[nodiscard]] uint32_t version() const { return version_; }
     [[nodiscard]] size_t entry_count() const { return entries_.size(); }
+    // Distinct chunk archives (excluding data embedded in the directory file).
+    [[nodiscard]] uint32_t archive_count() const { return archive_count_; }
 
 private:
     VpkFile() = default;
@@ -115,6 +117,7 @@ private:
     mutable std::unordered_map<uint16_t, ArchiveSlot> archives_;
     mutable uint64_t archive_use_counter_ = 0;
     size_t max_open_archives_ = kDefaultMaxOpenArchives;
+    uint32_t archive_count_ = 0;
 };
 
 } // namespace s2::vpk
