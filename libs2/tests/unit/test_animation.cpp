@@ -656,6 +656,19 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
             make_resource({{S2_BLOCK_DATA, text_bytes(clip_text.c_str())}});
         stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
+    {
+        // Same pose tracks but three pose frames over the same duration, and
+        // only two root-motion samples: root lookup must go by percentage.
+        std::string mismatch = clip_text;
+        const std::string old_frames = "m_nNumFrames = 2";
+        mismatch.replace(mismatch.find(old_frames), old_frames.size(), "m_nNumFrames = 3");
+        mismatch.replace(mismatch.find("[10, 0, 0, 1, 0, 0, 1, 0]"), std::strlen("[10, 0, 0, 1, 0, 0, 1, 0]"),
+                         "[10, 0, 0, 1, 0, 0, 0, 1]");
+        std::ofstream stream(root / "clips/mismatch.vnmclip_c", std::ios::binary);
+        const std::vector<uint8_t> bytes =
+            make_resource({{S2_BLOCK_DATA, text_bytes(mismatch.c_str())}});
+        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
 
     const std::vector<uint8_t> model_bytes = make_resource({
         {S2_BLOCK_MVTX, make_vertices()},
@@ -722,6 +735,20 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
                                                &error) == S2_OK);
         CHECK(std::fabs(position[0]) < 1e-4f);
         CHECK(position[1] == doctest::Approx(-5.0f));
+    }
+
+    SUBCASE("root lookup is percentage based when sample counts differ")
+    {
+        AnimationHandle mismatch;
+        REQUIRE(s2_animation_from_ag2_clip(source, "clips/mismatch.vnmclip", model.model,
+                                           &mismatch.animation, &error) == S2_OK);
+        float position[3] = {};
+        float rotation[4] = {};
+        REQUIRE(s2_animation_root_motion_at(mismatch.animation, 0, 5.0f, position, rotation, &error) == S2_OK);
+        // Halfway in time over 2 root samples = halfway in the root track.
+        // The old time*fps mapping (3 pose frames -> fps 0.2) clamped to the
+        // last root sample and returned 10.
+        CHECK(position[0] == doctest::Approx(5.0f));
     }
 
     s2_asset_source_free(source);

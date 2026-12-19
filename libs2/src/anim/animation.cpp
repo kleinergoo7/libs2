@@ -1447,8 +1447,11 @@ LocalBone root_transform_at(const Ag2Clip& ag2, const Clip& clip, float time)
     if (ag2.root_motion.size() <= 1) {
         return ag2.root_motion.empty() ? LocalBone{} : ag2.root_motion[0];
     }
-    const float position = std::clamp(time * clip.fps, 0.0f,
-                                     static_cast<float>(ag2.root_motion.size() - 1));
+    // Percentage-based like ValveResourceFormat's FrameTime lookup: the root
+    // track may have a different sample count than the pose tracks.
+    const float duration = clip_duration(clip);
+    const float fraction = duration > 0.0f ? std::clamp(time / duration, 0.0f, 1.0f) : 0.0f;
+    const float position = fraction * static_cast<float>(ag2.root_motion.size() - 1);
     const size_t index = static_cast<size_t>(position);
     const size_t next = std::min(index + 1, ag2.root_motion.size() - 1);
     const float frac = position - static_cast<float>(index);
