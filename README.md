@@ -6,7 +6,9 @@ resources and KV3, resolves dependencies, and decodes meshes, textures and
 materials **in memory**, with no offline extraction or converted intermediates.
 
 The core is engine-independent (no O3DE/Unreal/Godot/renderer dependencies),
-written in C++20 with a stable C ABI and optional C++-friendly headers.
+written in C++20 with a stable C ABI and optional C++ wrappers
+(`libs2/include/libs2/libs2.hpp`: move-only RAII handles, `s2::Exception`
+errors, `Kv3Value` navigation, async reads through `std::function`).
 
 > Status: the first vertical slice is complete — a real CS2 model and texture
 > are loaded from `pak01_dir.vpk` and displayed in the standalone viewer
@@ -18,7 +20,8 @@ written in C++20 with a stable C ABI and optional C++-friendly headers.
 ```
 libs2/include/libs2/   public C ABI headers (s2_core, s2_vpk, s2_kv3,
                        s2_resource, s2_texture, s2_model, s2_material,
-                       s2_asset_source, s2_cache)
+                       s2_asset_source, s2_cache, s2_map, s2_anim,
+                       s2_morph) plus the optional libs2.hpp wrappers
 libs2/src/             modules: core, vpk, kv3, resource, texture, mesh,
                        material, deps, cache
 libs2/tests/           unit tests, real-CS2 integration tests, fuzz targets

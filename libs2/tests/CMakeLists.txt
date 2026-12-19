@@ -4,6 +4,7 @@ add_executable(libs2_tests
     unit/test_asset_source.cpp
     unit/test_cache.cpp
     unit/test_core.cpp
+    unit/test_cpp_wrapper.cpp
     unit/test_kv3.cpp
     unit/test_morph.cpp
     unit/test_map.cpp
