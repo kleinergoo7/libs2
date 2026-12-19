@@ -152,6 +152,13 @@ using Mat4 = std::array<float, 16>;
 using Vec3 = std::array<float, 3>;
 using Quat = std::array<float, 4>; // xyzw
 
+struct LocalBone {
+    Vec3 position = {0, 0, 0};
+    Quat rotation = {0, 0, 0, 1};
+    float scale = 1.0f;
+};
+
+
 Mat4 mat_identity()
 {
     return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -380,6 +387,8 @@ struct Ag2Track {
 
 struct Ag2Clip {
     std::vector<Ag2Track> tracks;
+    std::vector<LocalBone> root_motion;
+    int32_t root_motion_frames = 0;
     std::vector<uint8_t> pose_data;
     std::vector<int32_t> offsets;
     int32_t frame_count = 0;
@@ -397,11 +406,28 @@ struct Clip {
     std::vector<FrameBlock> blocks;
 };
 
-struct LocalBone {
-    Vec3 position = {0, 0, 0};
-    Quat rotation = {0, 0, 0, 1};
-    float scale = 1.0f;
-};
+Quat quat_conjugate(Quat q)
+{
+    return {-q[0], -q[1], -q[2], q[3]};
+}
+
+Vec3 rotate_vector(const Quat& q_in, const Vec3& v)
+{
+    Quat q = q_in;
+    const float len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (len <= 0.0f) {
+        return v;
+    }
+    for (float& c : q) {
+        c /= len;
+    }
+    const Vec3 u = {q[0], q[1], q[2]};
+    const Vec3 t = {2.0f * (u[1] * v[2] - u[2] * v[1]), 2.0f * (u[2] * v[0] - u[0] * v[2]),
+                    2.0f * (u[0] * v[1] - u[1] * v[0])};
+    return {v[0] + q[3] * t[0] + (u[1] * t[2] - u[2] * t[1]),
+            v[1] + q[3] * t[1] + (u[2] * t[0] - u[0] * t[2]),
+            v[2] + q[3] * t[2] + (u[0] * t[1] - u[1] * t[0])};
+}
 
 DecoderKind decoder_kind_for(const std::string& name)
 {
@@ -723,6 +749,26 @@ Ag2Clip parse_ag2_clip(s2_kv3* document, const s2_kv3_value& root)
     }
     for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_compressedPoseOffsets"))) {
         ag2.offsets.push_back(static_cast<int32_t>(kv_int(item)));
+    }
+    if (const auto root_motion = kv_get(document, root, "m_rootMotion")) {
+        if (const auto frames = kv_get(document, *root_motion, "m_nNumFrames")) {
+            ag2.root_motion_frames = static_cast<int32_t>(kv_int(*frames));
+        }
+        for (s2_kv3_value transform : kv_array(document, kv_get(document, *root_motion, "m_transforms"))) {
+            std::vector<float> values;
+            for (s2_kv3_value component : kv_array(document, transform)) {
+                values.push_back(kv_float(component));
+            }
+            LocalBone bone;
+            if (values.size() >= 4) {
+                bone.position = {values[0], values[1], values[2]};
+                bone.scale = values[3];
+            }
+            if (values.size() >= 8) {
+                bone.rotation = {values[4], values[5], values[6], values[7]};
+            }
+            ag2.root_motion.push_back(bone);
+        }
     }
     const auto read_range = [&](const s2_kv3_value& object, const char* key, float& start, float& length) {
         if (const auto range = kv_get(document, object, key)) {
@@ -1371,6 +1417,79 @@ void compose_worlds(const s2_animation* handle, const std::vector<LocalBone>& sa
     }
 }
 
+float clip_duration(const Clip& clip)
+{
+    return clip.frame_count > 1 && clip.fps > 0.0f ? static_cast<float>(clip.frame_count - 1) / clip.fps : 0.0f;
+}
+
+// Wraps a time into [0, duration] (keeping the exact endpoint) or clamps it.
+float normalize_clip_time(const Clip& clip, float time, bool wrap)
+{
+    const float duration = clip_duration(clip);
+    if (duration <= 0.0f) {
+        return 0.0f;
+    }
+    if (time >= 0.0f && time <= duration) {
+        return time;
+    }
+    if (!wrap) {
+        return std::clamp(time, 0.0f, duration);
+    }
+    float t = std::fmod(time, duration);
+    if (t < 0.0f) {
+        t += duration;
+    }
+    return t;
+}
+
+LocalBone root_transform_at(const Ag2Clip& ag2, const Clip& clip, float time)
+{
+    if (ag2.root_motion.size() <= 1) {
+        return ag2.root_motion.empty() ? LocalBone{} : ag2.root_motion[0];
+    }
+    const float position = std::clamp(time * clip.fps, 0.0f,
+                                     static_cast<float>(ag2.root_motion.size() - 1));
+    const size_t index = static_cast<size_t>(position);
+    const size_t next = std::min(index + 1, ag2.root_motion.size() - 1);
+    const float frac = position - static_cast<float>(index);
+    LocalBone result;
+    const LocalBone& a = ag2.root_motion[index];
+    const LocalBone& b = ag2.root_motion[next];
+    for (int c = 0; c < 3; ++c) {
+        result.position[static_cast<size_t>(c)] =
+            a.position[static_cast<size_t>(c)] +
+            frac * (b.position[static_cast<size_t>(c)] - a.position[static_cast<size_t>(c)]);
+    }
+    result.rotation = quat_slerp(a.rotation, b.rotation, frac);
+    result.scale = a.scale + frac * (b.scale - a.scale);
+    return result;
+}
+
+LocalBone root_delta_no_scale(const LocalBone& from, const LocalBone& to)
+{
+    const Quat inverse = quat_conjugate(from.rotation);
+    LocalBone delta;
+    const Vec3 translation = {to.position[0] - from.position[0], to.position[1] - from.position[1],
+                              to.position[2] - from.position[2]};
+    delta.position = rotate_vector(inverse, translation);
+    delta.rotation = quat_multiply(inverse, to.rotation);
+    delta.scale = 1.0f;
+    return delta;
+}
+
+// Applies `first` then `second`.
+LocalBone compose_root(const LocalBone& first, const LocalBone& second)
+{
+    LocalBone result;
+    const Vec3 rotated = rotate_vector(second.rotation, first.position);
+    for (int c = 0; c < 3; ++c) {
+        result.position[static_cast<size_t>(c)] = second.position[static_cast<size_t>(c)] + rotated[static_cast<size_t>(c)];
+    }
+    result.rotation = quat_multiply(second.rotation, first.rotation);
+    result.scale = 1.0f;
+    return result;
+}
+
 
 // Weight of `index` among blend keys at `value` (ValveResourceFormat
 // AnimationFetch.KeyWeight): bracketing keys split weight linearly,
@@ -1664,6 +1783,90 @@ s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t ind
         }
 
         compose_worlds(handle, blended, out_world_matrices);
+    });
+}
+
+s2_result s2_animation_root_motion_frame_count(const s2_animation* animation, size_t clip_index,
+                                               uint32_t* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "root motion query requires an output value");
+        }
+        if (clip_index >= handle->clips.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation clip index out of range");
+        }
+        const Clip& clip = handle->clips[clip_index];
+        *out = clip.ag2_index >= 0
+                    ? static_cast<uint32_t>(handle->ag2_clips[static_cast<size_t>(clip.ag2_index)].root_motion.size())
+                    : 0u;
+    });
+}
+
+s2_result s2_animation_root_motion_at(const s2_animation* animation, size_t clip_index, float time,
+                                      float out_position[3], float out_rotation[4], s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out_position == nullptr || out_rotation == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "root motion sample requires output arrays");
+        }
+        if (clip_index >= handle->clips.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation clip index out of range");
+        }
+        const Clip& clip = handle->clips[clip_index];
+        LocalBone bone;
+        if (clip.ag2_index >= 0) {
+            bone = root_transform_at(handle->ag2_clips[static_cast<size_t>(clip.ag2_index)], clip,
+                                     normalize_clip_time(clip, time, clip.looping));
+        }
+        for (int c = 0; c < 3; ++c) {
+            out_position[c] = bone.position[static_cast<size_t>(c)];
+        }
+        for (int c = 0; c < 4; ++c) {
+            out_rotation[c] = bone.rotation[static_cast<size_t>(c)];
+        }
+    });
+}
+
+s2_result s2_animation_root_motion_delta(const s2_animation* animation, size_t clip_index,
+                                         float from_time, float to_time, float out_position[3],
+                                         float out_rotation[4], s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out_position == nullptr || out_rotation == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "root motion delta requires output arrays");
+        }
+        if (clip_index >= handle->clips.size()) {
+            s2::fail(S2_ERR_BOUNDS, "animation clip index out of range");
+        }
+        const Clip& clip = handle->clips[clip_index];
+        LocalBone delta;
+        if (clip.ag2_index >= 0) {
+            const Ag2Clip& ag2 = handle->ag2_clips[static_cast<size_t>(clip.ag2_index)];
+            if (ag2.root_motion.size() > 1) {
+                const float duration = clip_duration(clip);
+                const float from = normalize_clip_time(clip, from_time, false);
+                const float to = normalize_clip_time(clip, to_time, false);
+                if (from <= to) {
+                    delta = root_delta_no_scale(root_transform_at(ag2, clip, from), root_transform_at(ag2, clip, to));
+                } else {
+                    const LocalBone pre = root_delta_no_scale(root_transform_at(ag2, clip, from),
+                                                              root_transform_at(ag2, clip, duration));
+                    const LocalBone post = root_delta_no_scale(root_transform_at(ag2, clip, 0.0f),
+                                                               root_transform_at(ag2, clip, to));
+                    delta = compose_root(pre, post);
+                }
+            }
+        }
+        for (int c = 0; c < 3; ++c) {
+            out_position[c] = delta.position[static_cast<size_t>(c)];
+        }
+        for (int c = 0; c < 4; ++c) {
+            out_rotation[c] = delta.rotation[static_cast<size_t>(c)];
+        }
     });
 }
 

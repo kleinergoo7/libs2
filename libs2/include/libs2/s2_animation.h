@@ -60,6 +60,19 @@ s2_result s2_animation_sequence_view_at(const s2_animation* animation, size_t in
 s2_result s2_animation_sample(const s2_animation* animation, size_t index, float time,
                               float* out_world_matrices, size_t capacity_floats, s2_error* error);
 
+/* Root motion of an AnimGraph2 clip. Frame count is 0 when the clip
+ * carries none; at() returns the interpolated transform; delta() returns
+ * the motion between two times with the translation expressed in the
+ * start rotation's space (ValveResourceFormat GetDelta semantics, loop
+ * aware). Rotation is an xyzw quaternion. */
+s2_result s2_animation_root_motion_frame_count(const s2_animation* animation, size_t clip_index,
+                                               uint32_t* out, s2_error* error);
+s2_result s2_animation_root_motion_at(const s2_animation* animation, size_t clip_index, float time,
+                                      float out_position[3], float out_rotation[4], s2_error* error);
+s2_result s2_animation_root_motion_delta(const s2_animation* animation, size_t clip_index,
+                                         float from_time, float to_time, float out_position[3],
+                                         float out_rotation[4], s2_error* error);
+
 /* Samples a sequence: blends its referenced clips by fetch weights at the
  * given pose parameters, then applies its bone mask over the bind pose. */
 s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t index, float time, float pose0,

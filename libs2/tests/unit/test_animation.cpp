@@ -638,6 +638,13 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
         ]
         m_compressedPoseData = )KV3") + pose_blob + R"KV3(
         m_compressedPoseOffsets = [0, 4, 8]
+        m_rootMotion = {
+            m_nNumFrames = 2
+            m_transforms = [
+                [0, 0, 0, 1, 0, 0, 0, 1],
+                [10, 0, 0, 1, 0, 0, 1, 0]
+            ]
+        }
     })KV3";
 
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "libs2_ag2_test";
@@ -691,6 +698,31 @@ TEST_CASE("synthetic AnimGraph2 clip decodes quantized tracks")
     REQUIRE(s2_animation_sample(animation.animation, 0, 5.0f, world.data(), world.size(), &error) == S2_OK);
     CHECK(world[16 + 12] == doctest::Approx(1.0f));
     CHECK(world[16 + 0] == doctest::Approx(1.5f));
+
+    SUBCASE("root motion samples and deltas")
+    {
+        uint32_t root_frames = 0;
+        REQUIRE(s2_animation_root_motion_frame_count(animation.animation, 0, &root_frames, &error) == S2_OK);
+        CHECK(root_frames == 2);
+
+        float position[3] = {};
+        float rotation[4] = {};
+        REQUIRE(s2_animation_root_motion_at(animation.animation, 0, 5.0f, position, rotation, &error) == S2_OK);
+        CHECK(position[0] == doctest::Approx(5.0f));
+        CHECK(rotation[3] == doctest::Approx(std::cos(0.785398f)));
+
+        REQUIRE(s2_animation_root_motion_delta(animation.animation, 0, 0.0f, 10.0f, position, rotation,
+                                               &error) == S2_OK);
+        CHECK(position[0] == doctest::Approx(10.0f));
+        CHECK(position[1] == doctest::Approx(0.0f));
+
+        // From 90 degrees at x=5 to 180 degrees at x=10: the translation is
+        // expressed in the start rotation's space, so +x becomes -y.
+        REQUIRE(s2_animation_root_motion_delta(animation.animation, 0, 5.0f, 10.0f, position, rotation,
+                                               &error) == S2_OK);
+        CHECK(std::fabs(position[0]) < 1e-4f);
+        CHECK(position[1] == doctest::Approx(-5.0f));
+    }
 
     s2_asset_source_free(source);
     std::filesystem::remove_all(root);

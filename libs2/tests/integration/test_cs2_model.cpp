@@ -337,3 +337,41 @@ TEST_CASE("CS2 agent morph set decodes controllers and deltas")
     MESSAGE("blink weight with eye_blink=1: " << weights[static_cast<size_t>(blink_morph)]);
     CHECK(weights[static_cast<size_t>(blink_morph)] > 0.0f);
 }
+
+TEST_CASE("CS2 chicken walk clip carries root motion")
+{
+    const std::filesystem::path pak = cs2_root() / "game/csgo/pak01_dir.vpk";
+    if (!std::filesystem::exists(pak)) {
+        MESSAGE("CS2 not installed, skipping");
+        return;
+    }
+    s2_asset_source* source = nullptr;
+    s2_error error{};
+    REQUIRE(s2_asset_source_open_vpk(pak.c_str(), &source, &error) == S2_OK);
+
+    VpkHandle vpk;
+    REQUIRE(s2_vpk_open(pak.c_str(), &vpk.vpk, &error) == S2_OK);
+    s2_buffer file{};
+    REQUIRE(s2_vpk_read_file(vpk.vpk, "models/chicken/chicken.vmdl_c", &file, &error) == S2_OK);
+    ResourceHandle resource;
+    REQUIRE(s2_resource_from_memory(file.data, file.size, "chicken", &resource.resource, &error) == S2_OK);
+    s2_buffer_free(&file);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_ag2_clip(source, "animation/anims/chicken/world/chick_walk.vnmclip",
+                                       model.model, &animation.animation, &error) == S2_OK);
+    s2_asset_source_free(source);
+
+    uint32_t frames = 0;
+    REQUIRE(s2_animation_root_motion_frame_count(animation.animation, 0, &frames, &error) == S2_OK);
+    CHECK(frames == 39);
+
+    float position[3] = {};
+    float rotation[4] = {};
+    REQUIRE(s2_animation_root_motion_delta(animation.animation, 0, 0.0f, 1.2667f, position, rotation,
+                                           &error) == S2_OK);
+    MESSAGE("chick walk root motion: (" << position[0] << ", " << position[1] << ", " << position[2] << ")");
+    CHECK(std::fabs(position[0]) > 1.0f);
+}

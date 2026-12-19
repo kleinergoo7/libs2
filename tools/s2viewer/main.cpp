@@ -259,6 +259,7 @@ layout(location = 3) in vec4 joints;
 layout(location = 4) in vec4 weights;
 uniform mat4 uBones[256];
 uniform mat4 model;
+uniform vec3 uRootOffset;
 uniform mat4 view;
 uniform mat4 projection;
 out vec3 world_normal;
@@ -269,7 +270,7 @@ void main()
               + weights.y * uBones[int(joints.y + 0.5)]
               + weights.z * uBones[int(joints.z + 0.5)]
               + weights.w * uBones[int(joints.w + 0.5)];
-    vec4 world = model * skin * vec4(position, 1.0);
+    vec4 world = model * (skin * vec4(position, 1.0) + vec4(uRootOffset, 0.0));
     world_normal = mat3(model) * mat3(skin) * normal;
     frag_uv = uv;
     gl_Position = projection * view * world;
@@ -479,6 +480,7 @@ int main(int argc, char** argv)
     std::string clip_name;
     float clip_time = 0.0f;
     bool clip_requested = false;
+    bool root_motion = false;
     std::string sequence_name;
     float pose0 = 0.0f;
     float pose1 = 0.0f;
@@ -496,6 +498,8 @@ int main(int argc, char** argv)
             screenshot = argv[++i];
         } else if (arg == "--wireframe") {
             wireframe = true;
+        } else if (arg == "--root-motion") {
+            root_motion = true;
         } else if (arg == "--pose-bone" && i + 1 < argc) {
             pose_bone = std::atoi(argv[++i]);
         } else if (arg == "--pose-angle" && i + 1 < argc) {
@@ -531,7 +535,7 @@ int main(int argc, char** argv)
             std::fprintf(stderr,
                          "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
                          "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
-                         "[--sequence NAME --pose P0 --pose1 P1] "
+                         "[--sequence NAME --pose P0 --pose1 P1] [--root-motion] "
                          "[model | --map NAME [--map-limit N]]\n",
                          argv[0]);
             return 2;
@@ -872,6 +876,7 @@ int main(int argc, char** argv)
     const GLint loc_albedo = gl.get_uniform_location(program, "albedo");
     const GLint loc_light = gl.get_uniform_location(program, "light_dir");
     const GLint loc_bones = gl.get_uniform_location(program, "uBones[0]");
+    const GLint loc_root = gl.get_uniform_location(program, "uRootOffset");
 
     // Bind pose is the identity skin; --pose-bone rotates one bone about the
     // source Y axis through the origin so skinning is visibly exercised.
@@ -883,7 +888,23 @@ int main(int argc, char** argv)
     if (bone_count > 256) {
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
+    float root_offset[3] = {0, 0, 0};
     bool clip_sampled = false;
+    auto apply_root_motion = [&](s2_animation* animation_handle, size_t clip_index) {
+        if (!root_motion || animation_handle == nullptr) {
+            return;
+        }
+        float position[3] = {0, 0, 0};
+        float rotation[4] = {0, 0, 0, 1};
+        s2_error rm_error{};
+        if (s2_animation_root_motion_delta(animation_handle, clip_index, 0.0f, clip_time, position,
+                                          rotation, &rm_error) == S2_OK) {
+            for (int c = 0; c < 3; ++c) {
+                root_offset[c] = position[c];
+            }
+            std::printf("root motion: (%.3f, %.3f, %.3f)\n", position[0], position[1], position[2]);
+        }
+    };
     if ((clip_requested || sequence_requested || !ag2_path.empty()) && model != nullptr) {
         s2_animation* animation = nullptr;
         const s2_result animation_result =
@@ -953,6 +974,7 @@ int main(int argc, char** argv)
                         bone_skin[bi] = multiply(world_mat, inv_bind);
                     }
                     clip_sampled = true;
+                    apply_root_motion(animation, clip_index);
                 } else {
                     std::fprintf(stderr, "clip sample failed: %s\n", error.message);
                 }
@@ -1011,6 +1033,9 @@ int main(int argc, char** argv)
         const float up[3] = {0.0f, 1.0f, 0.0f};
         const Mat4 view = look_at(eye, scene.center, up);
         gl.use_program(program);
+        if (loc_root >= 0) {
+            gl.uniform3f(loc_root, root_offset[0], root_offset[1], root_offset[2]);
+        }
         if (loc_bones >= 0 && !bone_skin.empty()) {
             const GLsizei upload =
                 static_cast<GLsizei>(std::min<size_t>(bone_skin.size(), 256));

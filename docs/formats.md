@@ -135,7 +135,7 @@ Everything below is verified against a real Counter-Strike 2 installation
 - Limitations: flex (morph) channels in animation segments are
   materialized only through the morph module's rules API, not sampled
   into poses; user/material channels are skipped;
-  root motion and float curves are not applied; auto layers and IK
+  float curves are not applied; auto layers and IK
   locks are not evaluated; secondary animations are ignored.
 
 ## Morphs (flexes)
