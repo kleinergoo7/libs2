@@ -29,11 +29,35 @@ size_t s2_animation_bone_count(const s2_animation* animation);
 s2_result s2_animation_clip_info(const s2_animation* animation, size_t index, const char** name, float* fps,
                                  uint32_t* frame_count, float* duration, s2_error* error);
 
+/* Sequence (ASEQ) metadata. Flags: */
+#define S2_SEQ_1D 0x1u
+#define S2_SEQ_2D 0x2u
+#define S2_SEQ_TRIANGLE 0x4u
+#define S2_SEQ_FIXED 0x8u
+
+typedef struct s2_sequence_view {
+    const char* name;            /* borrowed, never NULL */
+    const char* bone_mask_name;  /* borrowed, may be empty */
+    uint32_t reference_count;
+    int32_t pose_parameter[2];
+    uint32_t flags;
+} s2_sequence_view;
+
+size_t s2_animation_sequence_count(const s2_animation* animation);
+s2_result s2_animation_sequence_view_at(const s2_animation* animation, size_t index, s2_sequence_view* out,
+                                        s2_error* error);
+
 /* Samples clip `index` at `time` seconds and writes bone world matrices
  * (column-major 4x4, bone_count * 16 floats) to `out_world_matrices`.
  * Looping clips wrap; non-looping clips clamp to the last frame. */
 s2_result s2_animation_sample(const s2_animation* animation, size_t index, float time,
                               float* out_world_matrices, size_t capacity_floats, s2_error* error);
+
+/* Samples a sequence: blends its referenced clips by fetch weights at the
+ * given pose parameters, then applies its bone mask over the bind pose. */
+s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t index, float time, float pose0,
+                                       float pose1, float* out_world_matrices, size_t capacity_floats,
+                                       s2_error* error);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -196,4 +196,29 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
     }
     CHECK(finite);
     CHECK(differs);
+
+    // ASEQ sequences mirror the clips for the AK-47 (all single-reference).
+    CHECK(s2_animation_sequence_count(animation.animation) == 5);
+    int sequence_reload = -1;
+    for (size_t i = 0; i < s2_animation_sequence_count(animation.animation); ++i) {
+        s2_sequence_view sequence{};
+        REQUIRE(s2_animation_sequence_view_at(animation.animation, i, &sequence, &error) == S2_OK);
+        REQUIRE(sequence.name != nullptr);
+        if (std::string(sequence.name) == "reload") {
+            sequence_reload = static_cast<int>(i);
+            CHECK(sequence.reference_count == 1);
+        }
+    }
+    REQUIRE(sequence_reload >= 0);
+    std::vector<float> seq_start(7 * 16);
+    std::vector<float> seq_mid(7 * 16);
+    REQUIRE(s2_animation_sample_sequence(animation.animation, static_cast<size_t>(sequence_reload), 0.0f,
+                                         0.0f, 0.0f, seq_start.data(), seq_start.size(), &error) == S2_OK);
+    REQUIRE(s2_animation_sample_sequence(animation.animation, static_cast<size_t>(sequence_reload), 1.2f,
+                                         0.0f, 0.0f, seq_mid.data(), seq_mid.size(), &error) == S2_OK);
+    bool seq_differs = false;
+    for (size_t i = 0; i < seq_start.size(); ++i) {
+        seq_differs = seq_differs || seq_start[i] != seq_mid[i];
+    }
+    CHECK(seq_differs);
 }

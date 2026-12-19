@@ -110,10 +110,14 @@ Everything below is verified against a real Counter-Strike 2 installation
   identical for unit-scale skeletons.
 - Binary KV3 blobs (LZ4 chained frames, Zstd, uncompressed) are
   supported, which ANIM segments require.
-- Limitations: clips are enumerated from the ANIM block directly
-  (ASEQ sequence metadata, blends and pose parameters are not decoded);
-  flex (morph) and user/material channels are skipped; root motion is
-  not applied; the newer AnimGraph2 clip format (`vnmclip_c` CNmClip)
+- ASEQ sequences are decoded: names, fetch references resolved to
+  clips, pose parameters, bone masks, and blend weights (fixed, 1D
+  linear, 2D bilinear, and triangle-grid per ValveResourceFormat's
+  AnimationFetch). `s2_animation_sample_sequence` blends referenced
+  clip locals and applies the sequence bone mask over the bind pose.
+- Limitations: flex (morph) and user/material channels are skipped;
+  root motion is not applied; auto layers and IK locks are not
+  evaluated; the newer AnimGraph2 clip format (`vnmclip_c` CNmClip)
   is not yet decoded.
 
 ## Maps

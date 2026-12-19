@@ -570,12 +570,35 @@ void decode_segment(const Segment& segment, int32_t frame_relative, std::vector<
 
 } // namespace
 
+struct Sequence {
+    std::string name;
+    std::vector<int32_t> references;
+    std::vector<int64_t> resolved_clips; // parallel to references, -1 when unresolved
+    int32_t pose_parameter[2] = {-1, -1};
+    std::vector<float> keys0;
+    std::vector<float> keys1;
+    int32_t group_size[2] = {1, 1};
+    bool is_1d = false;
+    bool is_2d = false;
+    bool is_triangle = false;
+    bool fixed_weight = false;
+    float fixed_value = 0.0f;
+    int64_t mask_index = 0;
+};
+
+struct BoneMask {
+    std::string name;
+    std::vector<std::pair<int32_t, float>> weights; // bone index -> weight
+};
+
 struct s2_animation {
     uint32_t magic = kMagic;
     s2_model* model = nullptr;
     std::vector<BoneBind> bones;
     std::vector<Segment> segments;
     std::vector<Clip> clips;
+    std::vector<Sequence> sequences;
+    std::vector<BoneMask> bone_masks;
 };
 
 namespace {
@@ -856,6 +879,114 @@ s2_result s2_animation_from_model(const s2_model* model, s2_animation** out, s2_
             animation->clips.push_back(std::move(clip));
         }
 
+        // Sequences (ASEQ), when the model carries a sequence group.
+        const int64_t seqgroup_block = get_index("seqgroup_data_block");
+        if (seqgroup_block > 0) {
+            KvDocument seq_doc;
+            const s2_kv3_value seq_root =
+                parse_block_kv(resource, static_cast<uint32_t>(seqgroup_block), seq_doc);
+            s2_kv3* seq = seq_doc.document;
+
+            std::vector<std::string> seq_bone_names;
+            for (s2_kv3_value item : kv_array(seq, kv_get(seq, seq_root, "m_localBoneNameArray"))) {
+                seq_bone_names.push_back(kv_string(item));
+            }
+            std::unordered_map<std::string, int32_t> bone_by_name;
+            for (size_t i = 0; i < animation->bones.size(); ++i) {
+                bone_by_name.try_emplace(lower_ascii(animation->bones[i].name), static_cast<int32_t>(i));
+            }
+            for (s2_kv3_value mask_value : kv_array(seq, kv_get(seq, seq_root, "m_localBoneMaskArray"))) {
+                BoneMask mask;
+                if (const auto name = kv_get(seq, mask_value, "m_sName")) {
+                    mask.name = kv_string(*name);
+                }
+                const auto bone_indices = kv_array(seq, kv_get(seq, mask_value, "m_nLocalBoneArray"));
+                const auto bone_weights = kv_array(seq, kv_get(seq, mask_value, "m_flBoneWeightArray"));
+                for (size_t i = 0; i < bone_indices.size(); ++i) {
+                    const int64_t name_index = kv_int(bone_indices[i]);
+                    if (name_index < 0 || static_cast<size_t>(name_index) >= seq_bone_names.size()) {
+                        continue;
+                    }
+                    const auto it = bone_by_name.find(lower_ascii(seq_bone_names[static_cast<size_t>(name_index)]));
+                    if (it == bone_by_name.end()) {
+                        continue;
+                    }
+                    const float weight = i < bone_weights.size() ? kv_float(bone_weights[i]) : 1.0f;
+                    mask.weights.emplace_back(it->second, weight);
+                }
+                animation->bone_masks.push_back(std::move(mask));
+            }
+
+            for (s2_kv3_value desc : kv_array(seq, kv_get(seq, seq_root, "m_localS1SeqDescArray"))) {
+                Sequence sequence;
+                if (const auto name = kv_get(seq, desc, "m_sName")) {
+                    sequence.name = kv_string(*name);
+                }
+                if (const auto value = kv_get(seq, desc, "m_nLocalWeightlist")) {
+                    sequence.mask_index = kv_int(*value);
+                }
+                if (const auto fetch = kv_get(seq, desc, "m_fetch")) {
+                    for (s2_kv3_value ref : kv_array(seq, kv_get(seq, *fetch, "m_localReferenceArray"))) {
+                        sequence.references.push_back(static_cast<int32_t>(kv_int(ref)));
+                    }
+                    const auto poses = kv_array(seq, kv_get(seq, *fetch, "m_nLocalPose"));
+                    for (size_t i = 0; i < poses.size() && i < 2; ++i) {
+                        sequence.pose_parameter[i] = static_cast<int32_t>(kv_int(poses[i]));
+                    }
+                    const auto groups = kv_array(seq, kv_get(seq, *fetch, "m_nGroupSize"));
+                    for (size_t i = 0; i < groups.size() && i < 2; ++i) {
+                        sequence.group_size[i] = static_cast<int32_t>(kv_int(groups[i]));
+                    }
+                    for (s2_kv3_value key : kv_array(seq, kv_get(seq, *fetch, "m_poseKeyArray0"))) {
+                        sequence.keys0.push_back(kv_float(key));
+                    }
+                    for (s2_kv3_value key : kv_array(seq, kv_get(seq, *fetch, "m_poseKeyArray1"))) {
+                        sequence.keys1.push_back(kv_float(key));
+                    }
+                    if (const auto flags = kv_get(seq, *fetch, "m_flags")) {
+                        if (const auto v = kv_get(seq, *flags, "m_b1D")) sequence.is_1d = kv_bool(*v);
+                        if (const auto v = kv_get(seq, *flags, "m_b2D")) sequence.is_2d = kv_bool(*v);
+                        if (const auto v = kv_get(seq, *flags, "m_b2D_TRI")) sequence.is_triangle = kv_bool(*v);
+                        if (sequence.is_triangle) {
+                            sequence.is_2d = true;
+                        }
+                    }
+                    if (const auto v = kv_get(seq, *fetch, "m_bFixedBlendWeight")) {
+                        sequence.fixed_weight = kv_bool(*v);
+                    }
+                    const auto fixed_vals = kv_array(seq, kv_get(seq, *fetch, "m_flFixedBlendWeightVals"));
+                    if (!fixed_vals.empty()) {
+                        sequence.fixed_value = kv_float(fixed_vals[0]);
+                    }
+                }
+                animation->sequences.push_back(std::move(sequence));
+            }
+
+        {
+            std::unordered_map<std::string, int64_t> clip_by_name;
+            for (size_t i = 0; i < animation->clips.size(); ++i) {
+                clip_by_name.try_emplace(lower_ascii(animation->clips[i].name), static_cast<int64_t>(i));
+            }
+            std::vector<std::string> seq_names;
+            for (s2_kv3_value item : kv_array(seq, kv_get(seq, seq_root, "m_localSequenceNameArray"))) {
+                seq_names.push_back(kv_string(item));
+            }
+            for (Sequence& sequence : animation->sequences) {
+                sequence.resolved_clips.assign(sequence.references.size(), -1);
+                for (size_t i = 0; i < sequence.references.size(); ++i) {
+                    const int32_t name_index = sequence.references[i];
+                    if (name_index < 0 || static_cast<size_t>(name_index) >= seq_names.size()) {
+                        continue;
+                    }
+                    const auto it = clip_by_name.find(lower_ascii(seq_names[static_cast<size_t>(name_index)]));
+                    if (it != clip_by_name.end()) {
+                        sequence.resolved_clips[i] = it->second;
+                    }
+                }
+            }
+        }
+        }
+
         *out = animation.release();
     });
 }
@@ -942,6 +1073,245 @@ std::vector<LocalBone> decode_frame(const s2_animation* animation, const Clip& c
     return bones;
 }
 
+std::vector<LocalBone> sample_clip_locals(const s2_animation* handle, const Clip& clip, float time)
+{
+    int32_t frame0 = 0;
+    int32_t frame1 = 0;
+    float frac = 0.0f;
+    if (clip.frame_count > 1 && clip.fps > 0.0f) {
+        const float duration = static_cast<float>(clip.frame_count - 1) / clip.fps;
+        float t = time;
+        if (clip.looping) {
+            t = std::fmod(t, duration);
+            if (t < 0.0f) {
+                t += duration;
+            }
+        } else {
+            t = std::clamp(t, 0.0f, duration);
+        }
+        const float position = t * clip.fps;
+        frame0 = static_cast<int32_t>(std::floor(position));
+        frac = position - static_cast<float>(frame0);
+        frame1 = std::min(frame0 + 1, clip.frame_count - 1);
+        if (frame0 >= clip.frame_count - 1) {
+            frame0 = clip.frame_count - 1;
+            frame1 = frame0;
+            frac = 0.0f;
+        }
+    }
+
+    std::vector<LocalBone> sampled = decode_frame(handle, clip, frame0, clip.additive);
+    if (frame1 != frame0 || frac > 0.0f) {
+        const std::vector<LocalBone> next = decode_frame(handle, clip, frame1, clip.additive);
+        for (size_t i = 0; i < sampled.size(); ++i) {
+            for (int c = 0; c < 3; ++c) {
+                sampled[i].position[static_cast<size_t>(c)] +=
+                    frac * (next[i].position[static_cast<size_t>(c)] - sampled[i].position[static_cast<size_t>(c)]);
+            }
+            sampled[i].rotation = quat_slerp(sampled[i].rotation, next[i].rotation, frac);
+            sampled[i].scale += frac * (next[i].scale - sampled[i].scale);
+        }
+    }
+
+    if (clip.additive) {
+        for (size_t i = 0; i < sampled.size(); ++i) {
+            const BoneBind& bind = handle->bones[i];
+            LocalBone composed;
+            composed.position = {bind.position[0] + sampled[i].position[0],
+                                 bind.position[1] + sampled[i].position[1],
+                                 bind.position[2] + sampled[i].position[2]};
+            composed.rotation = quat_multiply(bind.rotation, sampled[i].rotation);
+            composed.scale = bind.scale + (sampled[i].scale - 1.0f);
+            sampled[i] = composed;
+        }
+    }
+    return sampled;
+}
+
+void compose_worlds(const s2_animation* handle, const std::vector<LocalBone>& sampled, float* out)
+{
+    const size_t bone_count = handle->bones.size();
+    std::vector<Mat4> worlds(bone_count);
+    std::vector<char> computed(bone_count, 0);
+    std::vector<char> visiting(bone_count, 0);
+    const std::function<Mat4(size_t)> world_of = [&](size_t i) -> Mat4 {
+        if (computed[i]) {
+            return worlds[i];
+        }
+        if (visiting[i]) {
+            s2::fail_parse("cyclic bone parent chain during animation sampling");
+        }
+        visiting[i] = 1;
+        const LocalBone& local_bone = sampled[i];
+        Mat4 local = mat_from_pos_quat_scale(local_bone.position, local_bone.rotation, local_bone.scale);
+        Mat4 world = local;
+        const int32_t parent = handle->bones[i].parent;
+        if (parent >= 0 && static_cast<size_t>(parent) < bone_count && static_cast<size_t>(parent) != i) {
+            world = mat_multiply(world_of(static_cast<size_t>(parent)), local);
+        }
+        worlds[i] = world;
+        computed[i] = 1;
+        visiting[i] = 0;
+        return world;
+    };
+    for (size_t i = 0; i < bone_count; ++i) {
+        const Mat4 world = world_of(i);
+        std::memcpy(out + i * 16, world.data(), sizeof(Mat4));
+    }
+}
+
+
+// Weight of `index` among blend keys at `value` (ValveResourceFormat
+// AnimationFetch.KeyWeight): bracketing keys split weight linearly,
+// nearest key past either end takes all.
+float fetch_key_weight(const std::vector<float>& keys, float value, int32_t index)
+{
+    if (index < 0 || static_cast<size_t>(index) >= keys.size()) {
+        return 0.0f;
+    }
+    int32_t lower = -1;
+    int32_t upper = -1;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] <= value && (lower < 0 || keys[i] > keys[static_cast<size_t>(lower)])) {
+            lower = static_cast<int32_t>(i);
+        }
+        if (keys[i] >= value && (upper < 0 || keys[i] < keys[static_cast<size_t>(upper)])) {
+            upper = static_cast<int32_t>(i);
+        }
+    }
+    if (lower < 0 || upper < 0 || upper == lower) {
+        const int32_t only = lower >= 0 ? lower : upper;
+        return only == index ? 1.0f : 0.0f;
+    }
+    if (index != lower && index != upper) {
+        return 0.0f;
+    }
+    const float span = keys[static_cast<size_t>(upper)] - keys[static_cast<size_t>(lower)];
+    const float t = span != 0.0f ? (value - keys[static_cast<size_t>(lower)]) / span : 0.0f;
+    return index == lower ? 1.0f - t : t;
+}
+
+float fetch_triangle_corner_weight(int32_t index, int32_t width, int32_t height, int32_t cell_x, int32_t cell_y,
+                                   float u, float v)
+{
+    const auto grid_index = [](int32_t w, int32_t h, int32_t x, int32_t y) -> int32_t {
+        const int32_t cx = std::clamp(x, 0, w - 1);
+        const int32_t cy = std::clamp(y, 0, h - 1);
+        return cx + cy * w;
+    };
+    const int32_t bottom_left = grid_index(width, height, cell_x, cell_y);
+    const int32_t bottom_right = grid_index(width, height, cell_x + 1, cell_y);
+    const int32_t top_left = grid_index(width, height, cell_x, cell_y + 1);
+    const int32_t top_right = grid_index(width, height, cell_x + 1, cell_y + 1);
+
+    int32_t corner0 = 0, corner1 = 0, corner2 = 0;
+    float weight0 = 0.0f, weight1 = 0.0f;
+    const bool odd_cell = ((cell_x + cell_y) & 1) != 0;
+    if (odd_cell && u + v <= 1.0f) {
+        corner0 = top_left; corner1 = bottom_left; corner2 = bottom_right;
+        weight0 = v; weight1 = 1.0f - u - v;
+    } else if (odd_cell) {
+        corner0 = bottom_right; corner1 = top_right; corner2 = top_left;
+        weight0 = 1.0f - v; weight1 = u + v - 1.0f;
+    } else if (u <= v) {
+        corner0 = top_right; corner1 = top_left; corner2 = bottom_left;
+        weight0 = u; weight1 = v - u;
+    } else {
+        corner0 = bottom_left; corner1 = bottom_right; corner2 = top_right;
+        weight0 = 1.0f - u; weight1 = u - v;
+    }
+    if (weight1 < 0.001f) {
+        weight1 = 0.0f;
+    }
+    const float weight2 = std::max(0.0f, 1.0f - weight0 - weight1);
+    float total = 0.0f;
+    if (corner0 == index) total += weight0;
+    if (corner1 == index) total += weight1;
+    if (corner2 == index) total += weight2;
+    return total;
+}
+
+float fetch_triangle_weight(const std::vector<float>& row_keys, const std::vector<float>& column_keys,
+                            float row_value, float column_value, int32_t index)
+{
+    const int32_t width = static_cast<int32_t>(row_keys.size());
+    const int32_t height = static_cast<int32_t>(column_keys.size());
+    if (width <= 0 || height <= 0) {
+        return 0.0f;
+    }
+    int32_t cell_x = 0;
+    int32_t cell_y = 0;
+    float u = 0.0f, v = 0.0f;
+    float closest = 1000.0f;
+    const int32_t cell_rows = std::max(height - 1, 1);
+    for (int32_t x = 0; x < width - 1; ++x) {
+        const float row_span = row_keys[static_cast<size_t>(x) + 1] - row_keys[static_cast<size_t>(x)];
+        const float cell_u = row_span != 0.0f ? (row_value - row_keys[static_cast<size_t>(x)]) / row_span : 0.0f;
+        for (int32_t y = 0; y < cell_rows; ++y) {
+            const float column_span =
+                y + 1 < height ? column_keys[static_cast<size_t>(y) + 1] - column_keys[static_cast<size_t>(y)] : 0.0f;
+            const float cell_v = column_span != 0.0f
+                                     ? (column_value - column_keys[static_cast<size_t>(y)]) / column_span
+                                     : 0.0f;
+            if (cell_u <= 1.0f && cell_v <= 1.0f) {
+                return fetch_triangle_corner_weight(index, width, height, x, y, std::max(cell_u, 0.0f),
+                                                    std::max(cell_v, 0.0f));
+            }
+            const float offset_u = cell_u - 0.5f;
+            const float offset_v = cell_v - 0.5f;
+            const float distance = offset_v * offset_v + offset_u * offset_u;
+            if (distance < closest) {
+                closest = distance;
+                cell_x = x;
+                cell_y = y;
+                u = std::clamp(cell_u, 0.0f, 1.0f);
+                v = std::clamp(cell_v, 0.0f, 1.0f);
+            }
+        }
+    }
+    return fetch_triangle_corner_weight(index, width, height, cell_x, cell_y, u, v);
+}
+
+float fetch_weight(const Sequence& sequence, int32_t index, float pose0, float pose1)
+{
+    if (sequence.is_2d) {
+        const int32_t rows = sequence.group_size[0];
+        const int32_t columns = sequence.group_size[1];
+        if (rows <= 0 || columns <= 0) {
+            return 0.0f;
+        }
+        std::vector<float> row_keys(static_cast<size_t>(rows), 0.0f);
+        for (int32_t r = 0; r < rows; ++r) {
+            if (static_cast<size_t>(r) < sequence.keys0.size()) {
+                row_keys[static_cast<size_t>(r)] = sequence.keys0[static_cast<size_t>(r)];
+            }
+        }
+        std::vector<float> column_keys(static_cast<size_t>(columns), 0.0f);
+        for (int32_t c = 0; c < columns; ++c) {
+            const size_t source = static_cast<size_t>(rows * c);
+            if (source < sequence.keys1.size()) {
+                column_keys[static_cast<size_t>(c)] = sequence.keys1[source];
+            }
+        }
+        if (sequence.is_triangle) {
+            return fetch_triangle_weight(row_keys, column_keys, pose0, pose1, index);
+        }
+        return fetch_key_weight(row_keys, pose0, index % rows) *
+               fetch_key_weight(column_keys, pose1, index / rows);
+    }
+    const float value = sequence.fixed_weight ? sequence.fixed_value : pose0;
+    return fetch_key_weight(sequence.keys0, value, index);
+}
+
+LocalBone bind_local(const s2_animation* handle, size_t bone)
+{
+    LocalBone local;
+    local.position = handle->bones[bone].position;
+    local.rotation = handle->bones[bone].rotation;
+    local.scale = handle->bones[bone].scale;
+    return local;
+}
+
 } // namespace
 
 s2_result s2_animation_sample(const s2_animation* animation, size_t index, float time,
@@ -960,85 +1330,129 @@ s2_result s2_animation_sample(const s2_animation* animation, size_t index, float
             s2::fail(S2_ERR_BOUNDS, "animation output buffer is too small");
         }
         const Clip& clip = handle->clips[index];
+        const std::vector<LocalBone> sampled = sample_clip_locals(handle, clip, time);
+        compose_worlds(handle, sampled, out_world_matrices);
+    });
+}
 
-        int32_t frame0 = 0;
-        int32_t frame1 = 0;
-        float frac = 0.0f;
-        if (clip.frame_count > 1 && clip.fps > 0.0f) {
-            const float duration = static_cast<float>(clip.frame_count - 1) / clip.fps;
-            float t = time;
-            if (clip.looping) {
-                t = std::fmod(t, duration);
-                if (t < 0.0f) {
-                    t += duration;
-                }
-            } else {
-                t = std::clamp(t, 0.0f, duration);
-            }
-            const float position = t * clip.fps;
-            frame0 = static_cast<int32_t>(std::floor(position));
-            frac = position - static_cast<float>(frame0);
-            frame1 = std::min(frame0 + 1, clip.frame_count - 1);
-            if (frame0 >= clip.frame_count - 1) {
-                frame0 = clip.frame_count - 1;
-                frame1 = frame0;
-                frac = 0.0f;
-            }
+size_t s2_animation_sequence_count(const s2_animation* animation)
+{
+    try {
+        return check_handle(animation)->sequences.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_animation_sequence_view_at(const s2_animation* animation, size_t index, s2_sequence_view* out,
+                                        s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "sequence view requires an output struct");
         }
+        if (index >= handle->sequences.size()) {
+            s2::fail(S2_ERR_BOUNDS, "sequence index out of range");
+        }
+        const Sequence& sequence = handle->sequences[index];
+        out->name = sequence.name.c_str();
+        out->bone_mask_name = "";
+        if (sequence.mask_index > 0 &&
+            static_cast<size_t>(sequence.mask_index) < handle->bone_masks.size()) {
+            out->bone_mask_name = handle->bone_masks[static_cast<size_t>(sequence.mask_index)].name.c_str();
+        }
+        out->reference_count = static_cast<uint32_t>(sequence.references.size());
+        out->pose_parameter[0] = sequence.pose_parameter[0];
+        out->pose_parameter[1] = sequence.pose_parameter[1];
+        out->flags = 0;
+        if (sequence.is_1d) out->flags |= S2_SEQ_1D;
+        if (sequence.is_2d) out->flags |= S2_SEQ_2D;
+        if (sequence.is_triangle) out->flags |= S2_SEQ_TRIANGLE;
+        if (sequence.fixed_weight) out->flags |= S2_SEQ_FIXED;
+    });
+}
 
-        std::vector<LocalBone> sampled = decode_frame(handle, clip, frame0, clip.additive);
-        if (frame1 != frame0 || frac > 0.0f) {
-            const std::vector<LocalBone> next = decode_frame(handle, clip, frame1, clip.additive);
-            for (size_t i = 0; i < sampled.size(); ++i) {
+s2_result s2_animation_sample_sequence(const s2_animation* animation, size_t index, float time, float pose0,
+                                       float pose1, float* out_world_matrices, size_t capacity_floats,
+                                       s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_animation* handle = check_handle(animation);
+        if (out_world_matrices == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "sequence sample requires an output buffer");
+        }
+        if (index >= handle->sequences.size()) {
+            s2::fail(S2_ERR_BOUNDS, "sequence index out of range");
+        }
+        const size_t bone_count = handle->bones.size();
+        if (capacity_floats < bone_count * 16) {
+            s2::fail(S2_ERR_BOUNDS, "sequence output buffer is too small");
+        }
+        const Sequence& sequence = handle->sequences[index];
+
+        std::vector<LocalBone> blended(bone_count);
+        float running = 0.0f;
+        for (size_t ref = 0; ref < sequence.references.size(); ++ref) {
+            const float weight = fetch_weight(sequence, static_cast<int32_t>(ref), pose0, pose1);
+            if (weight <= 0.0f) {
+                continue;
+            }
+            const int64_t clip_index = ref < sequence.resolved_clips.size() ? sequence.resolved_clips[ref] : -1;
+            if (clip_index < 0) {
+                continue;
+            }
+            const std::vector<LocalBone> locals =
+                sample_clip_locals(handle, handle->clips[static_cast<size_t>(clip_index)], time);
+            if (running <= 0.0f) {
+                blended = locals;
+                running = weight;
+                continue;
+            }
+            const float t = weight / (running + weight);
+            for (size_t i = 0; i < bone_count; ++i) {
                 for (int c = 0; c < 3; ++c) {
-                    sampled[i].position[static_cast<size_t>(c)] +=
-                        frac * (next[i].position[static_cast<size_t>(c)] - sampled[i].position[static_cast<size_t>(c)]);
+                    blended[i].position[static_cast<size_t>(c)] +=
+                        t * (locals[i].position[static_cast<size_t>(c)] - blended[i].position[static_cast<size_t>(c)]);
                 }
-                sampled[i].rotation = quat_slerp(sampled[i].rotation, next[i].rotation, frac);
-                sampled[i].scale += frac * (next[i].scale - sampled[i].scale);
+                blended[i].rotation = quat_slerp(blended[i].rotation, locals[i].rotation, t);
+                blended[i].scale += t * (locals[i].scale - blended[i].scale);
+            }
+            running += weight;
+        }
+        if (running <= 0.0f) {
+            for (size_t i = 0; i < bone_count; ++i) {
+                blended[i] = bind_local(handle, i);
             }
         }
 
-        if (clip.additive) {
-            for (size_t i = 0; i < sampled.size(); ++i) {
-                const BoneBind& bind = handle->bones[i];
-                LocalBone composed;
-                composed.position = {bind.position[0] + sampled[i].position[0],
-                                     bind.position[1] + sampled[i].position[1],
-                                     bind.position[2] + sampled[i].position[2]};
-                composed.rotation = quat_multiply(bind.rotation, sampled[i].rotation);
-                composed.scale = bind.scale + (sampled[i].scale - 1.0f);
-                sampled[i] = composed;
+        if (sequence.mask_index > 0 &&
+            static_cast<size_t>(sequence.mask_index) < handle->bone_masks.size()) {
+            const BoneMask& mask = handle->bone_masks[static_cast<size_t>(sequence.mask_index)];
+            std::vector<float> mask_weights(bone_count, 0.0f);
+            for (const auto& [bone_index, weight] : mask.weights) {
+                if (bone_index >= 0 && static_cast<size_t>(bone_index) < bone_count) {
+                    mask_weights[static_cast<size_t>(bone_index)] = weight;
+                }
+            }
+            for (size_t i = 0; i < bone_count; ++i) {
+                const float w = mask_weights[i];
+                if (w <= 0.0f) {
+                    blended[i] = bind_local(handle, i);
+                    continue;
+                }
+                const LocalBone bind = bind_local(handle, i);
+                for (int c = 0; c < 3; ++c) {
+                    blended[i].position[static_cast<size_t>(c)] =
+                        bind.position[static_cast<size_t>(c)] +
+                        w * (blended[i].position[static_cast<size_t>(c)] - bind.position[static_cast<size_t>(c)]);
+                }
+                blended[i].rotation = quat_slerp(bind.rotation, blended[i].rotation, w);
+                blended[i].scale = bind.scale + w * (blended[i].scale - bind.scale);
             }
         }
 
-        std::vector<Mat4> worlds(bone_count);
-        std::vector<char> computed(bone_count, 0);
-        std::vector<char> visiting(bone_count, 0);
-        const std::function<Mat4(size_t)> world_of = [&](size_t i) -> Mat4 {
-            if (computed[i]) {
-                return worlds[i];
-            }
-            if (visiting[i]) {
-                s2::fail_parse("cyclic bone parent chain during animation sampling");
-            }
-            visiting[i] = 1;
-            const LocalBone& local_bone = sampled[i];
-            Mat4 local = mat_from_pos_quat_scale(local_bone.position, local_bone.rotation, local_bone.scale);
-            Mat4 world = local;
-            const int32_t parent = handle->bones[i].parent;
-            if (parent >= 0 && static_cast<size_t>(parent) < bone_count && static_cast<size_t>(parent) != i) {
-                world = mat_multiply(world_of(static_cast<size_t>(parent)), local);
-            }
-            worlds[i] = world;
-            computed[i] = 1;
-            visiting[i] = 0;
-            return world;
-        };
-        for (size_t i = 0; i < bone_count; ++i) {
-            const Mat4 world = world_of(i);
-            std::memcpy(out_world_matrices + i * 16, world.data(), sizeof(Mat4));
-        }
+        compose_worlds(handle, blended, out_world_matrices);
     });
 }
 

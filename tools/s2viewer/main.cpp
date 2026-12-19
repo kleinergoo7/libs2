@@ -478,6 +478,10 @@ int main(int argc, char** argv)
     std::string clip_name;
     float clip_time = 0.0f;
     bool clip_requested = false;
+    std::string sequence_name;
+    float pose0 = 0.0f;
+    float pose1 = 0.0f;
+    bool sequence_requested = false;
     std::string map_name;
     int64_t map_limit = -1;
 
@@ -499,6 +503,13 @@ int main(int argc, char** argv)
         } else if (arg == "--time" && i + 1 < argc) {
             clip_time = static_cast<float>(std::atof(argv[++i]));
             clip_requested = true;
+        } else if (arg == "--sequence" && i + 1 < argc) {
+            sequence_name = argv[++i];
+            sequence_requested = true;
+        } else if (arg == "--pose" && i + 1 < argc) {
+            pose0 = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--pose1" && i + 1 < argc) {
+            pose1 = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--map" && i + 1 < argc) {
             map_name = argv[++i];
         } else if (arg == "--map-limit" && i + 1 < argc) {
@@ -509,6 +520,7 @@ int main(int argc, char** argv)
             std::fprintf(stderr,
                          "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
                          "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
+                         "[--sequence NAME --pose P0 --pose1 P1] "
                          "[model | --map NAME [--map-limit N]]\n",
                          argv[0]);
             return 2;
@@ -823,9 +835,43 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
     bool clip_sampled = false;
-    if (clip_requested && model != nullptr) {
+    if ((clip_requested || sequence_requested) && model != nullptr) {
         s2_animation* animation = nullptr;
         if (s2_animation_from_model(model, &animation, &error) == S2_OK) {
+            if (sequence_requested) {
+                size_t seq_index = static_cast<size_t>(-1);
+                for (size_t si = 0; si < s2_animation_sequence_count(animation); ++si) {
+                    s2_sequence_view sequence_view{};
+                    if (s2_animation_sequence_view_at(animation, si, &sequence_view, &error) == S2_OK &&
+                        sequence_view.name != nullptr && sequence_name == sequence_view.name) {
+                        seq_index = si;
+                        break;
+                    }
+                }
+                if (seq_index == static_cast<size_t>(-1)) {
+                    std::fprintf(stderr, "warning: sequence '%s' not found\n", sequence_name.c_str());
+                } else {
+                    std::vector<float> world(bone_count * 16);
+                    if (s2_animation_sample_sequence(animation, seq_index, clip_time, pose0, pose1,
+                                                     world.data(), world.size(), &error) == S2_OK) {
+                        std::printf("sampling sequence '%s' at %.3fs pose=(%.3f, %.3f)\n",
+                                    sequence_name.c_str(), clip_time, pose0, pose1);
+                        for (size_t bi = 0; bi < bone_count; ++bi) {
+                            s2_bone_view bone_view{};
+                            s2_model_bone_at(model, bi, &bone_view, &error);
+                            Mat4 world_mat{};
+                            std::memcpy(world_mat.data(), world.data() + bi * 16, sizeof(Mat4));
+                            Mat4 inv_bind{};
+                            std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
+                            bone_skin[bi] = multiply(world_mat, inv_bind);
+                        }
+                        clip_sampled = true;
+                    } else {
+                        std::fprintf(stderr, "sequence sample failed: %s\n", error.message);
+                    }
+                }
+            }
+            if (!clip_sampled) {
             size_t clip_index = static_cast<size_t>(-1);
             std::string resolved_clip_name;
             const size_t clip_count = s2_animation_clip_count(animation);
@@ -860,6 +906,7 @@ int main(int argc, char** argv)
             if (clip_index == static_cast<size_t>(-1)) {
                 std::fprintf(stderr, "warning: clip '%s' not found; rendering bind pose\n",
                              clip_name.c_str());
+            }
             }
             s2_animation_free(animation);
         } else {

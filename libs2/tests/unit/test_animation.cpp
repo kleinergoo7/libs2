@@ -119,7 +119,7 @@ const char* kCtrl = R"KV3({
             ]
         }
     ]
-    embedded_animation = { group_data_block = 5 anim_data_block = 4 seqgroup_data_block = -1 }
+    embedded_animation = { group_data_block = 5 anim_data_block = 4 seqgroup_data_block = 7 }
 })KV3";
 
 const char* kMdat = R"KV3({
@@ -217,7 +217,14 @@ std::string make_anim_text()
     for (float s : {1.0f, 2.0f, 3.0f}) {
         append_f32(scale_payload, s);
     }
+    std::vector<uint8_t> position2_payload;
+    for (float x : {3.0f, 4.0f, 5.0f}) {
+        append_f32(position2_payload, x);
+        append_f32(position2_payload, 0.0f);
+        append_f32(position2_payload, 0.0f);
+    }
     const std::string position_container = blob_literal(make_segment(0, {0}, position_payload));
+    const std::string position2_container = blob_literal(make_segment(0, {0}, position2_payload));
     const std::string scale_container = blob_literal(make_segment(1, {0}, scale_payload));
     return std::string(R"KV3({
         m_animArray = [
@@ -231,6 +238,17 @@ std::string make_anim_text()
                         { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1] }
                     ]
                 }
+            },
+            {
+                m_name = "test2"
+                fps = 2
+                m_flags = { m_bLooping = true m_bDelta = false m_bAnimGraphAdditive = false }
+                m_pData = {
+                    m_nFrames = 3
+                    m_frameblockArray = [
+                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [2, 1] }
+                    ]
+                }
             }
         ]
         m_decoderArray = [
@@ -241,7 +259,9 @@ std::string make_anim_text()
             { m_nLocalChannel = 0 m_container = )KV3") +
            position_container + std::string(R"KV3( },
             { m_nLocalChannel = 1 m_container = )KV3") +
-           scale_container + R"KV3( }
+           scale_container + R"KV3( },
+            { m_nLocalChannel = 0 m_container = )KV3" +
+           position2_container + R"KV3( }
         ]
     })KV3";
 }
@@ -261,6 +281,47 @@ struct AnimationHandle {
     ~AnimationHandle() { s2_animation_free(animation); }
 };
 
+
+const char* kAseq = R"KV3({
+    m_localSequenceNameArray = ["test", "test2"]
+    m_localBoneNameArray = ["root", "child"]
+    m_localBoneMaskArray = [
+        { m_sName = "" m_nLocalBoneArray = [] m_flBoneWeightArray = [] },
+        { m_sName = "childonly" m_nLocalBoneArray = [1] m_flBoneWeightArray = [0.5] }
+    ]
+    m_localPoseParamArray = [ { m_sName = "pose0" } ]
+    m_localS1SeqDescArray = [
+        {
+            m_sName = "blend"
+            m_nLocalWeightlist = 1
+            m_fetch = {
+                m_flags = { m_b1D = true m_b2D = false m_b2D_TRI = false }
+                m_localReferenceArray = [0, 1]
+                m_nLocalPose = [0, -1]
+                m_nGroupSize = [2, 1]
+                m_poseKeyArray0 = [0, 1]
+                m_poseKeyArray1 = [0]
+                m_bFixedBlendWeight = false
+                m_flFixedBlendWeightVals = [0, 0]
+            }
+        },
+        {
+            m_sName = "blend_nomask"
+            m_nLocalWeightlist = 0
+            m_fetch = {
+                m_flags = { m_b1D = true m_b2D = false m_b2D_TRI = false }
+                m_localReferenceArray = [0, 1]
+                m_nLocalPose = [0, -1]
+                m_nGroupSize = [2, 1]
+                m_poseKeyArray0 = [0, 1]
+                m_poseKeyArray1 = [0]
+                m_bFixedBlendWeight = false
+                m_flFixedBlendWeightVals = [0, 0]
+            }
+        }
+    ]
+})KV3";
+
 std::string make_anim_text_swapped()
 {
     std::vector<uint8_t> position_payload;
@@ -275,6 +336,13 @@ std::string make_anim_text_swapped()
     }
     // Decoder/attribute mismatch: segment 0 uses the float decoder on the
     // Position channel and segment 1 the vector decoder on Scale.
+    std::vector<uint8_t> position2_payload;
+    for (float x : {3.0f, 4.0f, 5.0f}) {
+        append_f32(position2_payload, x);
+        append_f32(position2_payload, 0.0f);
+        append_f32(position2_payload, 0.0f);
+    }
+    const std::string position2_container = blob_literal(make_segment(1, {0}, position2_payload));
     const std::string position_container = blob_literal(make_segment(1, {0}, position_payload));
     const std::string scale_container = blob_literal(make_segment(0, {0}, scale_payload));
     return std::string(R"KV3({
@@ -289,6 +357,17 @@ std::string make_anim_text_swapped()
                         { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1] }
                     ]
                 }
+            },
+            {
+                m_name = "test2"
+                fps = 2
+                m_flags = { m_bLooping = true m_bDelta = false m_bAnimGraphAdditive = false }
+                m_pData = {
+                    m_nFrames = 3
+                    m_frameblockArray = [
+                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [2, 1] }
+                    ]
+                }
             }
         ]
         m_decoderArray = [
@@ -299,7 +378,9 @@ std::string make_anim_text_swapped()
             { m_nLocalChannel = 0 m_container = )KV3") +
            position_container + std::string(R"KV3( },
             { m_nLocalChannel = 1 m_container = )KV3") +
-           scale_container + R"KV3( }
+           scale_container + R"KV3( },
+            { m_nLocalChannel = 0 m_container = )KV3" +
+           position2_container + R"KV3( }
         ]
     })KV3";
 }
@@ -334,6 +415,7 @@ TEST_CASE("animation rejects decoder and attribute mismatches")
         {S2_BLOCK_ANIM, text_bytes(make_anim_text_swapped())},
         {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
         {S2_BLOCK_DATA, text_bytes(kData)},
+        {S2_BLOCK_ASEQ, text_bytes(kAseq)},
     });
     s2_error error{};
     CHECK(!build_and_sample(bytes, error));
@@ -376,6 +458,7 @@ TEST_CASE("animation sampling rejects cyclic MDAT skeleton parents")
         {S2_BLOCK_ANIM, text_bytes(make_anim_text())},
         {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
         {S2_BLOCK_DATA, text_bytes("{}")},
+        {S2_BLOCK_ASEQ, text_bytes(kAseq)},
     });
     s2_error error{};
     CHECK(!build_and_sample(bytes, error));
@@ -392,6 +475,7 @@ TEST_CASE("synthetic animation samples position and scale channels")
         {S2_BLOCK_ANIM, text_bytes(make_anim_text())},
         {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
         {S2_BLOCK_DATA, text_bytes(kData)},
+        {S2_BLOCK_ASEQ, text_bytes(kAseq)},
     });
 
     ResourceHandle resource;
@@ -403,7 +487,7 @@ TEST_CASE("synthetic animation samples position and scale channels")
 
     AnimationHandle animation;
     REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
-    REQUIRE(s2_animation_clip_count(animation.animation) == 1);
+    REQUIRE(s2_animation_clip_count(animation.animation) == 2);
     CHECK(s2_animation_bone_count(animation.animation) == 2);
 
     const char* name = nullptr;
@@ -452,5 +536,62 @@ TEST_CASE("synthetic animation samples position and scale channels")
         CHECK(s2_animation_sample(animation.animation, 0, 0.0f, world.data(), 8, &error) == S2_ERR_BOUNDS);
         CHECK(s2_animation_sample(animation.animation, 9, 0.0f, world.data(), world.size(), &error) ==
               S2_ERR_BOUNDS);
+    }
+}
+
+TEST_CASE("synthetic sequence blends clips and applies bone mask")
+{
+    const std::vector<uint8_t> bytes = make_resource({
+        {S2_BLOCK_MVTX, make_vertices()},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(kMdat)},
+        {S2_BLOCK_CTRL, text_bytes(kCtrl)},
+        {S2_BLOCK_ANIM, text_bytes(make_anim_text())},
+        {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
+        {S2_BLOCK_DATA, text_bytes(kData)},
+        {S2_BLOCK_ASEQ, text_bytes(kAseq)},
+    });
+    ResourceHandle resource;
+    s2_error error{};
+    REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource, &error) == S2_OK);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
+
+    REQUIRE(s2_animation_sequence_count(animation.animation) == 2);
+    s2_sequence_view view{};
+    REQUIRE(s2_animation_sequence_view_at(animation.animation, 0, &view, &error) == S2_OK);
+    REQUIRE(view.name != nullptr);
+    CHECK(std::string(view.name) == "blend");
+    CHECK(view.reference_count == 2);
+    CHECK((view.flags & S2_SEQ_1D) != 0);
+    CHECK(view.pose_parameter[0] == 0);
+    REQUIRE(view.bone_mask_name != nullptr);
+    CHECK(std::string(view.bone_mask_name) == "childonly");
+
+    std::array<float, 32> world{};
+
+    SUBCASE("midpoint blend without mask")
+    {
+        REQUIRE(s2_animation_sample_sequence(animation.animation, 1, 0.0f, 0.5f, 0.0f, world.data(),
+                                             world.size(), &error) == S2_OK);
+        // test frame0 x=1, test2 frame0 x=3, midpoint = 2.
+        CHECK(world[16 + 12] == doctest::Approx(2.0f));
+    }
+
+    SUBCASE("midpoint blend with 0.5 bone mask over bind x=1")
+    {
+        REQUIRE(s2_animation_sample_sequence(animation.animation, 0, 0.0f, 0.5f, 0.0f, world.data(),
+                                             world.size(), &error) == S2_OK);
+        CHECK(world[16 + 12] == doctest::Approx(1.5f));
+        CHECK(world[12] == doctest::Approx(0.0f));
+    }
+
+    SUBCASE("endpoint selects first clip")
+    {
+        REQUIRE(s2_animation_sample_sequence(animation.animation, 1, 0.0f, 0.0f, 0.0f, world.data(),
+                                             world.size(), &error) == S2_OK);
+        CHECK(world[16 + 12] == doctest::Approx(1.0f));
     }
 }
