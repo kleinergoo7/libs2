@@ -37,8 +37,9 @@ doctest (MIT)
   Copyright (c) 2016-2024 Viktor Kirilov. Test framework (tests only).
   https://github.com/doctest/doctest
 
-stb_image_write (MIT / public domain)
-  Copyright (c) 2017 Sean Barrett. Screenshot PNG writing (tools only).
+stb_image / stb_image_write (MIT / public domain)
+  Copyright (c) 2017 Sean Barrett. PNG/JPEG/WebP texture decoding and
+  screenshot PNG writing.
   https://github.com/nothings/stb
 
 zstd (BSD-2-Clause / GPLv2)

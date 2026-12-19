@@ -13,6 +13,12 @@
 #define BCDEC_IMPLEMENTATION
 #include <bcdec.h>
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_WEBP
+#include <stb_image.h>
+
 #include <lz4.h>
 #include <zstd.h>
 
@@ -68,6 +74,14 @@ struct FormatInfo {
     uint32_t bytes_per_pixel_or_block = 0;
     bool supported = false;
 };
+
+// Formats whose tail is a complete PNG/JPEG/WebP image rather than mips.
+bool is_raw_image(Format format)
+{
+    return format == Format::JpegRgba8888 || format == Format::PngRgba8888 ||
+           format == Format::JpegDxt5 || format == Format::PngDxt5 ||
+           format == Format::WebpRgba8888 || format == Format::WebpDxt5;
+}
 
 FormatInfo format_info(Format format)
 {
@@ -126,6 +140,14 @@ FormatInfo format_info(Format format)
         return {false, 1, true};
     case Format::R8Unorm:
         return {false, 1, true};
+    case Format::JpegRgba8888:
+    case Format::PngRgba8888:
+    case Format::JpegDxt5:
+    case Format::PngDxt5:
+    case Format::WebpRgba8888:
+    case Format::WebpDxt5:
+        // The tail is a whole image; dimensions come from the image itself.
+        return {false, 4, true};
     default:
         return {false, 0, false};
     }
@@ -176,6 +198,8 @@ struct Texture {
     uint32_t compression_method = 0; // 0 none, 1 lz4, 2 zstd
     std::vector<int32_t> compressed_mip_sizes;
     std::vector<uint8_t> mip_tail;
+
+    [[nodiscard]] bool raw_image() const { return is_raw_image(header.format); }
 
     [[nodiscard]] uint32_t slices(uint32_t mip) const
     {
@@ -239,6 +263,12 @@ struct Texture {
 
     void validate_tail() const
     {
+        if (raw_image()) {
+            if (mip_tail.empty()) {
+                s2::fail_bounds("raw image texture has no image data");
+            }
+            return;
+        }
         uint64_t offset = 0;
         for (uint32_t level = header.mip_count; level-- > 0;) {
             uint64_t size = mip_size(level);
@@ -660,6 +690,27 @@ s2_result s2_texture_decode_rgba8(const s2_texture* texture, uint32_t mip, s2_bu
             s2::fail(S2_ERR_INVALID_ARGUMENT, "s2_texture_decode_rgba8 requires an output buffer");
         }
         *out = s2_buffer{};
+        if (impl.raw_image()) {
+            if (mip != 0) {
+                s2::fail(S2_ERR_BOUNDS, "raw image textures only have mip 0");
+            }
+            int width = 0;
+            int height = 0;
+            int channels = 0;
+            stbi_uc* decoded = stbi_load_from_memory(impl.mip_tail.data(),
+                                                    static_cast<int>(impl.mip_tail.size()), &width,
+                                                    &height, &channels, 4);
+            if (decoded == nullptr) {
+                s2::fail_parse(std::string("cannot decode embedded texture image: ") +
+                               (stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown"));
+            }
+            const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+            s2_buffer output = s2::alloc_buffer(byte_count);
+            std::memcpy(output.data, decoded, byte_count);
+            stbi_image_free(decoded);
+            *out = output;
+            return;
+        }
         if (mip >= impl.header.mip_count) {
             s2::fail(S2_ERR_BOUNDS, "texture mip index out of range");
         }

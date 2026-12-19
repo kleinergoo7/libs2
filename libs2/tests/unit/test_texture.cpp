@@ -146,6 +146,52 @@ TEST_CASE("texture decodes a DXT1 block")
     s2_buffer_free(&pixels);
 }
 
+TEST_CASE("texture decodes embedded PNG images")
+{
+    // 2x2 RGBA PNG: red, green / blue, white.
+    const uint8_t png[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xB6, 0x0D,
+        0x24, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+        0x1F, 0x0C, 0x81, 0x34, 0x18, 0x00, 0x00, 0x49, 0xC8, 0x09, 0xF7, 0xF9, 0xAB, 0xB6, 0x0D, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    };
+    const std::vector<uint8_t> tail(png, png + sizeof(png));
+    const std::vector<uint8_t> resource_bytes = make_texture_resource(2, 2, 16, 1, tail);
+    ResourceHandle resource;
+    s2_error error{};
+    REQUIRE(s2_resource_from_memory(resource_bytes.data(), resource_bytes.size(), "png.vtex_c",
+                                    &resource.resource, &error) == S2_OK);
+    TextureHandle texture;
+    REQUIRE(s2_texture_from_resource(resource.resource, &texture.texture, &error) == S2_OK);
+
+    s2_buffer pixels{};
+    REQUIRE(s2_texture_decode_rgba8(texture.texture, 0, &pixels, &error) == S2_OK);
+    REQUIRE(pixels.size == 16);
+    const uint8_t expected[16] = {255, 0,   0, 255, 0, 255, 0, 255,
+                                  0,   0, 255, 255, 255, 255, 255, 255};
+    CHECK(std::memcmp(pixels.data, expected, sizeof(expected)) == 0);
+    s2_buffer_free(&pixels);
+
+    SUBCASE("mip 0 only")
+    {
+        CHECK(s2_texture_decode_rgba8(texture.texture, 1, &pixels, &error) == S2_ERR_BOUNDS);
+    }
+
+    SUBCASE("corrupt image data fails")
+    {
+        std::vector<uint8_t> corrupt = resource_bytes;
+        // Flip a byte in the PNG's IDAT payload (tail starts after the DATA block).
+        corrupt[corrupt.size() - 30] ^= 0xFF;
+        ResourceHandle bad;
+        REQUIRE(s2_resource_from_memory(corrupt.data(), corrupt.size(), nullptr, &bad.resource,
+                                        &error) == S2_OK);
+        TextureHandle bad_texture;
+        REQUIRE(s2_texture_from_resource(bad.resource, &bad_texture.texture, &error) == S2_OK);
+        CHECK(s2_texture_decode_rgba8(bad_texture.texture, 0, &pixels, &error) != S2_OK);
+    }
+}
+
 TEST_CASE("texture rejects malformed input")
 {
     s2_error error{};

@@ -39,7 +39,10 @@ Everything below is verified against a real Counter-Strike 2 installation
   DXT5 (BC3), ATI1N (BC4), ATI2N (BC5), RGBA8888, BGRA8888, IA88, I8, A8,
   R8_UNORM, R16, RG1616, RGBA16161616, R16F/RG1616F/RGBA16161616F,
   R32F/RG3232F/RGB323232F/RGBA32323232F, R32_UINT.
-- Not yet: ETC2/EAC families, JPEG/PNG/WebP-carried textures, cube/array
+- Raw-image formats (JPEG/PNG/WebP carried, e.g. PNG_RGBA8888 used by
+  ~26% of sampled CS2 textures) decode through stb_image to RGBA8; the
+  image's own dimensions win over the header, and only mip 0 exists.
+- Not yet: ETC2/EAC families, cube/array
   *rendering* (data layout is handled; viewer shows slice 0 only in
   practice).
 
