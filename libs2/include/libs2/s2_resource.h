@@ -42,34 +42,34 @@ typedef struct s2_block_view {
 
 /* Parses a compiled resource from memory. The data is copied, so the caller
  * may release its buffer afterwards. `name` is optional and used in errors. */
-s2_result s2_resource_from_memory(const void* data, size_t size, const char* name, s2_resource** out,
+S2_API s2_result s2_resource_from_memory(const void* data, size_t size, const char* name, s2_resource** out,
                                   s2_error* error);
 
 /* Resources are reference counted. s2_model_from_resource() retains the
  * resource it is given; s2_resource_retain() lets other owners do the same. */
-void s2_resource_retain(s2_resource* resource);
-void s2_resource_release(s2_resource* resource);
+S2_API void s2_resource_retain(s2_resource* resource);
+S2_API void s2_resource_release(s2_resource* resource);
 
 /* Header version (always 12 for supported files) and resource file version. */
-uint16_t s2_resource_header_version(const s2_resource* resource);
-uint16_t s2_resource_file_version(const s2_resource* resource);
+S2_API uint16_t s2_resource_header_version(const s2_resource* resource);
+S2_API uint16_t s2_resource_file_version(const s2_resource* resource);
 
 /* Size declared in the header. For textures this excludes the streaming mip
  * data that follows it, so it can be smaller than the input. */
-uint32_t s2_resource_declared_size(const s2_resource* resource);
+S2_API uint32_t s2_resource_declared_size(const s2_resource* resource);
 
 /* Total number of bytes held by the resource (declared size plus any
  * streaming tail that was part of the input). */
-size_t s2_resource_data_size(const s2_resource* resource);
+S2_API size_t s2_resource_data_size(const s2_resource* resource);
 
 /* Borrowed view of an arbitrary byte range of the resource data. */
-s2_result s2_resource_slice(const s2_resource* resource, uint64_t offset, size_t size, s2_slice* out,
+S2_API s2_result s2_resource_slice(const s2_resource* resource, uint64_t offset, size_t size, s2_slice* out,
                             s2_error* error);
 
-uint32_t s2_resource_block_count(const s2_resource* resource);
-s2_result s2_resource_block_at(const s2_resource* resource, uint32_t index, s2_block_view* out,
+S2_API uint32_t s2_resource_block_count(const s2_resource* resource);
+S2_API s2_result s2_resource_block_at(const s2_resource* resource, uint32_t index, s2_block_view* out,
                                s2_error* error);
-s2_result s2_resource_find_block(const s2_resource* resource, uint32_t type, s2_block_view* out,
+S2_API s2_result s2_resource_find_block(const s2_resource* resource, uint32_t type, s2_block_view* out,
                                  s2_error* error);
 
 /* External resource references from the RERL block. */
@@ -78,13 +78,13 @@ typedef struct s2_external_ref {
     const char* name; /* owned by the resource */
 } s2_external_ref;
 
-size_t s2_resource_external_ref_count(const s2_resource* resource);
-s2_result s2_resource_external_ref_at(const s2_resource* resource, size_t index, s2_external_ref* out,
+S2_API size_t s2_resource_external_ref_count(const s2_resource* resource);
+S2_API s2_result s2_resource_external_ref_at(const s2_resource* resource, size_t index, s2_external_ref* out,
                                       s2_error* error);
 
 /* Parses the DATA block as KV3 when it is one. Returns S2_ERR_UNSUPPORTED when
  * the DATA block is not KV3 (for example for textures). */
-s2_result s2_resource_data_kv3(const s2_resource* resource, s2_kv3** out, s2_error* error);
+S2_API s2_result s2_resource_data_kv3(const s2_resource* resource, s2_kv3** out, s2_error* error);
 
 #ifdef __cplusplus
 } /* extern "C" */

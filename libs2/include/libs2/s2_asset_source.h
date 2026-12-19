@@ -22,35 +22,35 @@ extern "C" {
 typedef struct s2_asset_source s2_asset_source;
 
 /* Opens a VPK directory file as an asset source. */
-s2_result s2_asset_source_open_vpk(const char* dir_vpk_path, s2_asset_source** out, s2_error* error);
+S2_API s2_result s2_asset_source_open_vpk(const char* dir_vpk_path, s2_asset_source** out, s2_error* error);
 
 /* Opens a loose directory tree as an asset source. Paths are resolved
  * relative to the directory; ".." components are rejected. */
-s2_result s2_asset_source_open_directory(const char* directory_path, s2_asset_source** out,
+S2_API s2_result s2_asset_source_open_directory(const char* directory_path, s2_asset_source** out,
                                          s2_error* error);
 
 /* Asset sources are reference counted. Owners such as s2_map retain the
  * source they are given; s2_asset_source_free() releases one reference. */
-void s2_asset_source_retain(s2_asset_source* source);
-void s2_asset_source_free(s2_asset_source* source);
+S2_API void s2_asset_source_retain(s2_asset_source* source);
+S2_API void s2_asset_source_free(s2_asset_source* source);
 
 /* Installs an optional read cache (retained by the source; NULL clears it).
  * Resolved paths are the cache keys. Reads that miss populate the cache on
  * a best-effort basis. Safe to call concurrently with reads. */
-s2_result s2_asset_source_set_cache(s2_asset_source* source, s2_cache* cache, s2_error* error);
+S2_API s2_result s2_asset_source_set_cache(s2_asset_source* source, s2_cache* cache, s2_error* error);
 
 /* True when `path` resolves in the source. `path` may omit the trailing "_c"
  * of compiled resources. */
-bool s2_asset_source_exists(const s2_asset_source* source, const char* path);
+S2_API bool s2_asset_source_exists(const s2_asset_source* source, const char* path);
 
 /* Resolves a logical path to the actual path in the source by writing it to
  * `buffer` (NUL terminated). Returns S2_ERR_NOT_FOUND when nothing matches. */
-s2_result s2_asset_source_resolve(const s2_asset_source* source, const char* path, char* buffer,
+S2_API s2_result s2_asset_source_resolve(const s2_asset_source* source, const char* path, char* buffer,
                                   size_t capacity, s2_error* error);
 
 /* Reads a whole file. The path is resolved as in s2_asset_source_resolve().
  * The caller owns the buffer and releases it with s2_buffer_free(). */
-s2_result s2_asset_source_read(const s2_asset_source* source, const char* path, s2_buffer* out,
+S2_API s2_result s2_asset_source_read(const s2_asset_source* source, const char* path, s2_buffer* out,
                                s2_error* error);
 
 /* Callback for asynchronous reads. Invoked on a worker thread with ownership
@@ -60,7 +60,7 @@ typedef void (*s2_asset_read_callback)(s2_buffer buffer, s2_result result, void*
 
 /* Schedules an asynchronous read on the shared worker pool. The source handle
  * may be released immediately; in-flight reads keep it alive internally. */
-s2_result s2_asset_source_read_async(const s2_asset_source* source, const char* path,
+S2_API s2_result s2_asset_source_read_async(const s2_asset_source* source, const char* path,
                                      s2_asset_read_callback callback, void* user, s2_error* error);
 
 #ifdef __cplusplus

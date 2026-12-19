@@ -30,27 +30,27 @@ typedef struct s2_vpk_entry_info {
 
 /* Opens a VPK directory file, for example ".../csgo/pak01_dir.vpk".
  * Chunk archives are opened lazily on first use. */
-s2_result s2_vpk_open(const char* dir_vpk_path, s2_vpk** out, s2_error* error);
+S2_API s2_result s2_vpk_open(const char* dir_vpk_path, s2_vpk** out, s2_error* error);
 
 /* Closes the archive and all lazily opened chunk files. No other thread may
  * be inside a call on this handle at the same time. */
-void s2_vpk_close(s2_vpk* vpk);
+S2_API void s2_vpk_close(s2_vpk* vpk);
 
-uint32_t s2_vpk_version(const s2_vpk* vpk);
-size_t s2_vpk_entry_count(const s2_vpk* vpk);
+S2_API uint32_t s2_vpk_version(const s2_vpk* vpk);
+S2_API size_t s2_vpk_entry_count(const s2_vpk* vpk);
 
 /* Looks up an entry. Paths are case-insensitive and accept '/' or '\\'. */
-s2_result s2_vpk_find_entry(const s2_vpk* vpk, const char* path, s2_vpk_entry_info* out, s2_error* error);
+S2_API s2_result s2_vpk_find_entry(const s2_vpk* vpk, const char* path, s2_vpk_entry_info* out, s2_error* error);
 
 /* Reads a whole file into memory. The caller owns `out` and must release it
  * with s2_buffer_free(). */
-s2_result s2_vpk_read_file(const s2_vpk* vpk, const char* path, s2_buffer* out, s2_error* error);
+S2_API s2_result s2_vpk_read_file(const s2_vpk* vpk, const char* path, s2_buffer* out, s2_error* error);
 
 /* Enumerates entries whose path starts with `prefix` (case-insensitive).
  * Pass an empty string or NULL to enumerate everything. The callback runs on
  * the calling thread. */
 typedef void (*s2_vpk_list_callback)(const char* path, uint64_t size, void* user);
-s2_result s2_vpk_list(const s2_vpk* vpk, const char* prefix, s2_vpk_list_callback callback, void* user,
+S2_API s2_result s2_vpk_list(const s2_vpk* vpk, const char* prefix, s2_vpk_list_callback callback, void* user,
                       s2_error* error);
 
 #ifdef __cplusplus

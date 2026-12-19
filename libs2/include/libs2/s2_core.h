@@ -11,6 +11,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Symbol visibility for shared-library builds. */
+#if defined(_WIN32) && defined(LIBS2_SHARED)
+#  if defined(LIBS2_EXPORTS)
+#    define S2_API __declspec(dllexport)
+#  else
+#    define S2_API __declspec(dllimport)
+#  endif
+#elif defined(__GNUC__) && defined(LIBS2_SHARED)
+#  define S2_API __attribute__((visibility("default")))
+#else
+#  define S2_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -64,24 +77,24 @@ typedef struct s2_allocator {
 } s2_allocator;
 
 /* Returns S2_ABI_VERSION of this build. */
-uint32_t s2_abi_version(void);
+S2_API uint32_t s2_abi_version(void);
 
 /* Returns a static version string such as "0.1.0". */
-const char* s2_version_string(void);
+S2_API const char* s2_version_string(void);
 
 /* Installs or clears the allocator used for caller-owned buffers.
  * The allocator is copied. It must remain valid while any s2_buffer
  * allocated through it is still alive. */
-s2_result s2_set_allocator(const s2_allocator* allocator, s2_error* error);
+S2_API s2_result s2_set_allocator(const s2_allocator* allocator, s2_error* error);
 
 /* Copies the error recorded on the calling thread by the last failing call. */
-void s2_get_last_error(s2_error* error);
+S2_API void s2_get_last_error(s2_error* error);
 
 /* Clears the error recorded on the calling thread. */
-void s2_clear_last_error(void);
+S2_API void s2_clear_last_error(void);
 
 /* Frees a buffer returned by the library and zeroes it. */
-void s2_buffer_free(s2_buffer* buffer);
+S2_API void s2_buffer_free(s2_buffer* buffer);
 
 #ifdef __cplusplus
 } /* extern "C" */

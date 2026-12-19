@@ -21,27 +21,27 @@ typedef struct s2_map s2_map;
 /* Opens a compiled world resource (for example "maps/de_dust2/world.vwrld")
  * from an asset source, resolves its world nodes and entity lump, and
  * loads the referenced instance models. The source is retained. */
-s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** out, s2_error* error);
+S2_API s2_result s2_map_open(s2_asset_source* source, const char* world_path, s2_map** out, s2_error* error);
 
-void s2_map_free(s2_map* map);
+S2_API void s2_map_free(s2_map* map);
 
 /* Overall world bounds in source coordinates. */
-s2_result s2_map_bounds(const s2_map* map, float min_out[3], float max_out[3], s2_error* error);
+S2_API s2_result s2_map_bounds(const s2_map* map, float min_out[3], float max_out[3], s2_error* error);
 
 /* Geometry instances (scene objects) placed in the world. */
-size_t s2_map_instance_count(const s2_map* map);
-s2_result s2_map_instance_at(const s2_map* map, size_t index, const char** model_path,
+S2_API size_t s2_map_instance_count(const s2_map* map);
+S2_API s2_result s2_map_instance_at(const s2_map* map, size_t index, const char** model_path,
                              float transform_out[12], s2_error* error);
 
 /* Mesh count of one instance, loading its model on demand. Instances
  * whose models fail to load report the stored load error here. */
-s2_result s2_map_instance_mesh_count(const s2_map* map, size_t instance, size_t* out, s2_error* error);
+S2_API s2_result s2_map_instance_mesh_count(const s2_map* map, size_t instance, size_t* out, s2_error* error);
 
 /* Draw-call meshes flattened across all instances, decoded like model
  * meshes. `instance_index` receives the owning instance. Instances whose
  * models fail to load contribute zero meshes. */
-size_t s2_map_mesh_count(const s2_map* map);
-s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uint32_t* instance_index,
+S2_API size_t s2_map_mesh_count(const s2_map* map);
+S2_API s2_result s2_map_mesh_at(const s2_map* map, size_t index, s2_mesh_view* out, uint32_t* instance_index,
                          s2_error* error);
 
 /* Entities from the map's entity lump. */
@@ -53,9 +53,9 @@ typedef struct s2_entity_view {
     uint32_t connection_count;
 } s2_entity_view;
 
-bool s2_map_entity_lump_found(const s2_map* map);
-size_t s2_map_entity_count(const s2_map* map);
-s2_result s2_map_entity_at(const s2_map* map, size_t index, s2_entity_view* out, s2_error* error);
+S2_API bool s2_map_entity_lump_found(const s2_map* map);
+S2_API size_t s2_map_entity_count(const s2_map* map);
+S2_API s2_result s2_map_entity_at(const s2_map* map, size_t index, s2_entity_view* out, s2_error* error);
 
 /* Entity I/O connections (one output firing one input on a target). */
 typedef struct s2_entity_connection_view {
@@ -68,7 +68,7 @@ typedef struct s2_entity_connection_view {
     uint32_t target_type;
 } s2_entity_connection_view;
 
-s2_result s2_map_entity_connection_at(const s2_map* map, size_t entity_index,
+S2_API s2_result s2_map_entity_connection_at(const s2_map* map, size_t entity_index,
                                       size_t connection_index, s2_entity_connection_view* out,
                                       s2_error* error);
 

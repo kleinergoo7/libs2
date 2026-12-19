@@ -46,54 +46,54 @@ typedef struct s2_bone_view {
 
 /* Parses a compiled model resource. The resource is retained and may be
  * released by the caller afterwards. Mesh buffers are decoded on first use. */
-s2_result s2_model_from_resource(const s2_resource* resource, s2_model** out, s2_error* error);
+S2_API s2_result s2_model_from_resource(const s2_resource* resource, s2_model** out, s2_error* error);
 
-void s2_model_free(s2_model* model);
+S2_API void s2_model_free(s2_model* model);
 
 /* Number of draw-call meshes across all embedded meshes (all LODs). */
-size_t s2_model_mesh_count(const s2_model* model);
+S2_API size_t s2_model_mesh_count(const s2_model* model);
 
 /* Decodes (or returns the cached) mesh at the given index. */
-s2_result s2_model_mesh_at(const s2_model* model, size_t index, s2_mesh_view* out, s2_error* error);
+S2_API s2_result s2_model_mesh_at(const s2_model* model, size_t index, s2_mesh_view* out, s2_error* error);
 
 /* --- Level of detail ---------------------------------------------------- */
 
 /* Total declared LOD levels (including empty ones). Level 0 is the most
  * detailed. Returns 0 when the model declares no LOD data. */
-uint32_t s2_model_lod_level_count(const s2_model* model);
+S2_API uint32_t s2_model_lod_level_count(const s2_model* model);
 
 /* Screen-size metric at which `level` becomes active. */
-s2_result s2_model_lod_switch_distance(const s2_model* model, uint32_t level, float* out, s2_error* error);
+S2_API s2_result s2_model_lod_switch_distance(const s2_model* model, uint32_t level, float* out, s2_error* error);
 
 /* LOD mask of a model mesh index (0 when the model has no entry for it). */
-uint64_t s2_model_mesh_lod_mask(const s2_model* model, int32_t mesh_index);
+S2_API uint64_t s2_model_mesh_lod_mask(const s2_model* model, int32_t mesh_index);
 
 /* True when the mesh is present in `level`. Meshes without a mask entry are
  * present in every level. */
-bool s2_model_mesh_in_lod(const s2_model* model, int32_t mesh_index, uint32_t level);
+S2_API bool s2_model_mesh_in_lod(const s2_model* model, int32_t mesh_index, uint32_t level);
 
 /* Number of draw-call meshes present in `level`. */
-size_t s2_model_mesh_count_for_lod(const s2_model* model, uint32_t level);
+S2_API size_t s2_model_mesh_count_for_lod(const s2_model* model, uint32_t level);
 
 /* Selects the LOD level for a screen-size metric (100 / on-screen size of a
  * unit sphere): the highest available level whose switch value the metric
  * has reached, never below the lowest populated level. */
-int32_t s2_model_select_lod(const s2_model* model, float metric);
+S2_API int32_t s2_model_select_lod(const s2_model* model, float metric);
 
 /* --- Mesh groups (body groups) ------------------------------------------ */
 
-uint64_t s2_model_default_mesh_group_mask(const s2_model* model);
-size_t s2_model_mesh_group_count(const s2_model* model);
-s2_result s2_model_mesh_group_name_at(const s2_model* model, size_t index, const char** out,
+S2_API uint64_t s2_model_default_mesh_group_mask(const s2_model* model);
+S2_API size_t s2_model_mesh_group_count(const s2_model* model);
+S2_API s2_result s2_model_mesh_group_name_at(const s2_model* model, size_t index, const char** out,
                                       s2_error* error);
 
 /* --- Referenced external meshes ------------------------------------------ */
 
-size_t s2_model_bone_count(const s2_model* model);
-s2_result s2_model_bone_at(const s2_model* model, size_t index, s2_bone_view* out, s2_error* error);
+S2_API size_t s2_model_bone_count(const s2_model* model);
+S2_API s2_result s2_model_bone_at(const s2_model* model, size_t index, s2_bone_view* out, s2_error* error);
 
-size_t s2_model_reference_mesh_count(const s2_model* model);
-s2_result s2_model_reference_mesh_at(const s2_model* model, size_t index, int32_t* mesh_index,
+S2_API size_t s2_model_reference_mesh_count(const s2_model* model);
+S2_API s2_result s2_model_reference_mesh_at(const s2_model* model, size_t index, int32_t* mesh_index,
                                      uint64_t* lod_mask, const char** name, s2_error* error);
 
 #ifdef __cplusplus
