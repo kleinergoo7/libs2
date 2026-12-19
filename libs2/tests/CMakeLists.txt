@@ -1,5 +1,6 @@
 add_executable(libs2_tests
     unit/test_main.cpp
+    unit/test_animation.cpp
     unit/test_asset_source.cpp
     unit/test_cache.cpp
     unit/test_core.cpp

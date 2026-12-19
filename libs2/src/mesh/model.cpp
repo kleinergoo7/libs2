@@ -3,6 +3,8 @@
 // Model.cs, Mesh.cs and VBIB.cs (MIT, ValveResourceFormat contributors).
 #include <libs2/s2_model.h>
 
+#include "model_internal.h"
+
 #include "core/core_internal.h"
 
 #include <libs2/s2_kv3.h>
@@ -1276,6 +1278,19 @@ s2_model* check_handle(const s2_model* model)
     }
     return const_cast<s2_model*>(model);
 }
+
+} // namespace
+
+namespace s2::model_internal {
+
+s2_resource* resource_of(s2_model* model)
+{
+    return check_handle(model)->resource;
+}
+
+} // namespace s2::model_internal
+
+namespace {
 
 } // namespace
 

@@ -5,6 +5,7 @@
 // write a screenshot for automated validation.
 //
 // SPDX-License-Identifier: MIT
+#include <libs2/s2_animation.h>
 #include <libs2/s2_asset_source.h>
 #include <libs2/s2_material.h>
 #include <libs2/s2_model.h>
@@ -40,6 +41,22 @@ using Mat4 = std::array<float, 16>;
 Mat4 identity()
 {
     return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}
+
+Mat4 multiply(const Mat4& a, const Mat4& b)
+{
+    Mat4 result{};
+    result.fill(0);
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[static_cast<size_t>(k * 4 + row)] * b[static_cast<size_t>(col * 4 + k)];
+            }
+            result[static_cast<size_t>(col * 4 + row)] = sum;
+        }
+    }
+    return result;
 }
 
 Mat4 perspective(float fovy_rad, float aspect, float near_plane, float far_plane)
@@ -439,6 +456,9 @@ int main(int argc, char** argv)
     bool wireframe = false;
     int pose_bone = -1;
     float pose_angle_deg = 0.0f;
+    std::string clip_name;
+    float clip_time = 0.0f;
+    bool clip_requested = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -452,12 +472,18 @@ int main(int argc, char** argv)
             pose_bone = std::atoi(argv[++i]);
         } else if (arg == "--pose-angle" && i + 1 < argc) {
             pose_angle_deg = static_cast<float>(std::atof(argv[++i]));
+        } else if (arg == "--clip" && i + 1 < argc) {
+            clip_name = argv[++i];
+            clip_requested = true;
+        } else if (arg == "--time" && i + 1 < argc) {
+            clip_time = static_cast<float>(std::atof(argv[++i]));
+            clip_requested = true;
         } else if (!arg.empty() && arg[0] != '-') {
             model_path = arg;
         } else {
             std::fprintf(stderr,
                          "usage: %s [--vpk pak01_dir.vpk] [--screenshot out.png] [--wireframe] "
-                         "[--pose-bone N --pose-angle DEG] [model]\n",
+                         "[--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] [model]\n",
                          argv[0]);
             return 2;
         }
@@ -692,7 +718,46 @@ int main(int argc, char** argv)
     if (bone_count > 256) {
         std::fprintf(stderr, "warning: model has %zu bones; only the first 256 are skinned\n", bone_count);
     }
-    if (pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
+    bool clip_sampled = false;
+    if (clip_requested) {
+        s2_animation* animation = nullptr;
+        if (s2_animation_from_model(model, &animation, &error) == S2_OK) {
+            size_t clip_index = static_cast<size_t>(-1);
+            const size_t clip_count = s2_animation_clip_count(animation);
+            for (size_t ci = 0; ci < clip_count; ++ci) {
+                const char* name = nullptr;
+                if (s2_animation_clip_info(animation, ci, &name, nullptr, nullptr, nullptr, &error) == S2_OK &&
+                    name != nullptr && (clip_name.empty() || clip_name == name)) {
+                    clip_index = ci;
+                    break;
+                }
+            }
+            if (clip_index != static_cast<size_t>(-1)) {
+                std::vector<float> world(bone_count * 16);
+                if (s2_animation_sample(animation, clip_index, clip_time, world.data(), world.size(),
+                                        &error) == S2_OK) {
+                    const char* sampled_name = clip_name.c_str();
+                    std::printf("sampling clip '%s' at %.3fs\n", sampled_name, clip_time);
+                    for (size_t bi = 0; bi < bone_count; ++bi) {
+                        s2_bone_view bone_view{};
+                        s2_model_bone_at(model, bi, &bone_view, &error);
+                        Mat4 world_mat{};
+                        std::memcpy(world_mat.data(), world.data() + bi * 16, sizeof(Mat4));
+                        Mat4 inv_bind{};
+                        std::memcpy(inv_bind.data(), bone_view.inverse_bind_pose, sizeof(Mat4));
+                        bone_skin[bi] = multiply(world_mat, inv_bind);
+                    }
+                    clip_sampled = true;
+                } else {
+                    std::fprintf(stderr, "clip sample failed: %s\n", error.message);
+                }
+            }
+            s2_animation_free(animation);
+        } else {
+            std::fprintf(stderr, "animation load failed: %s\n", error.message);
+        }
+    }
+    if (!clip_sampled && pose_bone >= 0 && static_cast<size_t>(pose_bone) < bone_count) {
         const float angle = pose_angle_deg * 3.14159265f / 180.0f;
         const float c = std::cos(angle);
         const float sn = std::sin(angle);

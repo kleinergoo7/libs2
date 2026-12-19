@@ -1,5 +1,6 @@
 // Model decoding against the real CS2 AK-47. Skipped when CS2 is absent.
 #include <doctest.h>
+#include <libs2/s2_animation.h>
 #include <libs2/s2_model.h>
 #include <libs2/s2_resource.h>
 #include <libs2/s2_vpk.h>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -32,6 +34,11 @@ struct ResourceHandle {
 struct ModelHandle {
     s2_model* model = nullptr;
     ~ModelHandle() { s2_model_free(model); }
+};
+
+struct AnimationHandle {
+    s2_animation* animation = nullptr;
+    ~AnimationHandle() { s2_animation_free(animation); }
 };
 
 } // namespace
@@ -146,4 +153,47 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
     REQUIRE(bolt.name != nullptr);
     CHECK(std::string(bolt.name) == "bolt");
     CHECK(bolt.parent_index == 1);
+
+    // Embedded animation: five clips in the AK-47 ANIM block.
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
+    CHECK(s2_animation_bone_count(animation.animation) == 7);
+    const size_t clip_count = s2_animation_clip_count(animation.animation);
+    MESSAGE("AK-47 clips: " << clip_count);
+    CHECK(clip_count >= 5);
+
+    int reload_index = -1;
+    for (size_t i = 0; i < clip_count; ++i) {
+        const char* clip_name = nullptr;
+        float clip_fps = 0.0f;
+        uint32_t clip_frames = 0;
+        float clip_duration = 0.0f;
+        REQUIRE(s2_animation_clip_info(animation.animation, i, &clip_name, &clip_fps, &clip_frames,
+                                       &clip_duration, &error) == S2_OK);
+        REQUIRE(clip_name != nullptr);
+        MESSAGE("clip " << i << ": " << std::string(clip_name) << " fps=" << clip_fps
+                        << " frames=" << clip_frames << " duration=" << clip_duration);
+        if (std::string(clip_name) == "reload") {
+            reload_index = static_cast<int>(i);
+            CHECK(clip_frames == 74);
+            CHECK(clip_fps == doctest::Approx(30.0f));
+            CHECK(clip_duration == doctest::Approx(73.0f / 30.0f));
+        }
+    }
+    REQUIRE(reload_index >= 0);
+
+    std::vector<float> pose_start(7 * 16);
+    std::vector<float> pose_mid(7 * 16);
+    REQUIRE(s2_animation_sample(animation.animation, static_cast<size_t>(reload_index), 0.0f,
+                                pose_start.data(), pose_start.size(), &error) == S2_OK);
+    REQUIRE(s2_animation_sample(animation.animation, static_cast<size_t>(reload_index), 1.2f,
+                                pose_mid.data(), pose_mid.size(), &error) == S2_OK);
+    bool finite = true;
+    bool differs = false;
+    for (size_t i = 0; i < pose_start.size(); ++i) {
+        finite = finite && std::isfinite(pose_start[i]) && std::isfinite(pose_mid[i]);
+        differs = differs || pose_start[i] != pose_mid[i];
+    }
+    CHECK(finite);
+    CHECK(differs);
 }

@@ -1,0 +1,337 @@
+// Synthetic animation tests: hand-built ANIM/AGRP segment containers in
+// text KV3. No CS2 installation required.
+#include <doctest.h>
+#include <libs2/s2_animation.h>
+#include <libs2/s2_model.h>
+#include <libs2/s2_resource.h>
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+void append_u16(std::vector<uint8_t>& out, uint16_t v)
+{
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t v)
+{
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    }
+}
+
+void append_f32(std::vector<uint8_t>& out, float v)
+{
+    uint8_t bytes[4];
+    std::memcpy(bytes, &v, 4);
+    out.insert(out.end(), bytes, bytes + 4);
+}
+
+// Builds a compiled resource from (block type, payload) pairs.
+std::vector<uint8_t> make_resource(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& blocks)
+{
+    const uint32_t directory_start = 16;
+    const uint32_t data_start = directory_start + static_cast<uint32_t>(blocks.size()) * 12;
+    std::vector<uint8_t> out;
+    append_u32(out, 0);
+    append_u16(out, 12);
+    append_u16(out, 1);
+    append_u32(out, 8);
+    append_u32(out, static_cast<uint32_t>(blocks.size()));
+    uint32_t offset = data_start;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const uint32_t entry = directory_start + static_cast<uint32_t>(i) * 12;
+        append_u32(out, blocks[i].first);
+        append_u32(out, offset - (entry + 4));
+        append_u32(out, static_cast<uint32_t>(blocks[i].second.size()));
+        offset += static_cast<uint32_t>(blocks[i].second.size());
+    }
+    for (const auto& [type, payload] : blocks) {
+        (void)type;
+        out.insert(out.end(), payload.begin(), payload.end());
+    }
+    const uint32_t total = static_cast<uint32_t>(out.size());
+    std::memcpy(out.data(), &total, 4);
+    return out;
+}
+
+std::vector<uint8_t> text_bytes(const std::string& text)
+{
+    std::vector<uint8_t> bytes(text.begin(), text.end());
+    bytes.push_back(0);
+    return bytes;
+}
+
+// Quad vertices: pos3 + uv2 (20 byte stride), indices 0,1,2,0,2,3.
+std::vector<uint8_t> make_vertices()
+{
+    const float verts[][5] = {{0, 0, 0, 0, 0}, {1, 0, 0, 1, 0}, {1, 1, 0, 1, 1}, {0, 1, 0, 0, 1}};
+    std::vector<uint8_t> data;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(verts);
+    data.assign(bytes, bytes + sizeof(verts));
+    return data;
+}
+
+std::vector<uint8_t> make_indices()
+{
+    std::vector<uint8_t> data;
+    for (uint16_t index : {0, 1, 2, 0, 2, 3}) {
+        append_u16(data, index);
+    }
+    return data;
+}
+
+const char* kCtrl = R"KV3({
+    embedded_meshes = [
+        {
+            m_Name = "synthetic"
+            m_nMeshIndex = 0
+            m_nDataBlock = 2
+            m_vertexBuffers = [
+                {
+                    m_nBlockIndex = 0
+                    m_nElementCount = 4
+                    m_nElementSizeInBytes = 20
+                    m_bMeshoptCompressed = false
+                    m_bCompressedZSTD = false
+                    m_inputLayoutFields = [
+                        { m_pSemanticName = "POSITION" m_nSemanticIndex = 0 m_Format = 6 m_nOffset = 0 },
+                        { m_pSemanticName = "TEXCOORD" m_nSemanticIndex = 0 m_Format = 16 m_nOffset = 12 }
+                    ]
+                }
+            ]
+            m_indexBuffers = [
+                {
+                    m_nBlockIndex = 1
+                    m_nElementCount = 6
+                    m_nElementSizeInBytes = 2
+                    m_bMeshoptCompressed = false
+                    m_bCompressedZSTD = false
+                    m_inputLayoutFields = []
+                }
+            ]
+        }
+    ]
+    embedded_animation = { group_data_block = 5 anim_data_block = 4 seqgroup_data_block = -1 }
+})KV3";
+
+const char* kMdat = R"KV3({
+    m_sceneObjects = [
+        {
+            m_vMinBounds = [0, 0, 0]
+            m_vMaxBounds = [1, 1, 0]
+            m_drawCalls = [
+                {
+                    m_nVertexCount = 4
+                    m_nIndexCount = 6
+                    m_nBaseVertex = 0
+                    m_nStartIndex = 0
+                    m_indexBuffer = { m_hBuffer = 0 }
+                    m_vertexBuffers = [ { m_hBuffer = 0 } ]
+                    m_material = "materials/synthetic.vmat"
+                    m_nPrimitiveType = 5
+                }
+            ]
+        }
+    ]
+})KV3";
+
+const char* kData = R"KV3({
+    m_modelSkeleton = {
+        m_boneName = ["root", "child"]
+        m_nParent = [-1, 0]
+        m_bonePosParent = [[0, 0, 0], [1, 0, 0]]
+        m_boneRotParent = [[0, 0, 0, 1], [0, 0, 0, 1]]
+        m_boneScaleParent = [1, 1]
+    }
+})KV3";
+
+const char* kDecodeKey = R"KV3({
+    m_decodeKey = {
+        m_userArray = []
+        m_dataChannelArray = [
+            {
+                m_szChannelClass = "BoneChannel"
+                m_szVariableName = "Position"
+                m_szElementNameArray = ["child"]
+                m_nElementIndexArray = [0]
+            },
+            {
+                m_szChannelClass = "BoneChannel"
+                m_szVariableName = "Scale"
+                m_szElementNameArray = ["child"]
+                m_nElementIndexArray = [0]
+            }
+        ]
+    }
+})KV3";
+
+// Segment container: u16 decoder index, u16 cardinality, u16 num elements,
+// u16 total length, int16 element ids, payload.
+std::vector<uint8_t> make_segment(uint16_t decoder_index, const std::vector<int16_t>& elements,
+                                  const std::vector<uint8_t>& payload)
+{
+    std::vector<uint8_t> out;
+    append_u16(out, decoder_index);
+    append_u16(out, 1);
+    append_u16(out, static_cast<uint16_t>(elements.size()));
+    append_u16(out, static_cast<uint16_t>(8 + elements.size() * 2 + payload.size()));
+    for (int16_t element : elements) {
+        append_u16(out, static_cast<uint16_t>(element));
+    }
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::string blob_literal(const std::vector<uint8_t>& bytes)
+{
+    std::string result = "#[";
+    char hex[4];
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (i > 0) {
+            result += " ";
+        }
+        std::snprintf(hex, sizeof(hex), "%02x", bytes[i]);
+        result += hex;
+    }
+    result += "]";
+    return result;
+}
+
+std::string make_anim_text()
+{
+    std::vector<uint8_t> position_payload;
+    for (float x : {1.0f, 2.0f, 3.0f}) {
+        append_f32(position_payload, x);
+        append_f32(position_payload, 0.0f);
+        append_f32(position_payload, 0.0f);
+    }
+    std::vector<uint8_t> scale_payload;
+    for (float s : {1.0f, 2.0f, 3.0f}) {
+        append_f32(scale_payload, s);
+    }
+    const std::string position_container = blob_literal(make_segment(0, {0}, position_payload));
+    const std::string scale_container = blob_literal(make_segment(1, {0}, scale_payload));
+    return std::string(R"KV3({
+        m_animArray = [
+            {
+                m_name = "test"
+                fps = 2
+                m_flags = { m_bLooping = true m_bDelta = false m_bAnimGraphAdditive = false }
+                m_pData = {
+                    m_nFrames = 3
+                    m_frameblockArray = [
+                        { m_nStartFrame = 0 m_nEndFrame = 2 m_segmentIndexArray = [0, 1] }
+                    ]
+                }
+            }
+        ]
+        m_decoderArray = [
+            { m_szName = "CCompressedFullVector3" },
+            { m_szName = "CCompressedFullFloat" }
+        ]
+        m_segmentArray = [
+            { m_nLocalChannel = 0 m_container = )KV3") +
+           position_container + std::string(R"KV3( },
+            { m_nLocalChannel = 1 m_container = )KV3") +
+           scale_container + R"KV3( }
+        ]
+    })KV3";
+}
+
+struct ResourceHandle {
+    s2_resource* resource = nullptr;
+    ~ResourceHandle() { s2_resource_release(resource); }
+};
+
+struct ModelHandle {
+    s2_model* model = nullptr;
+    ~ModelHandle() { s2_model_free(model); }
+};
+
+struct AnimationHandle {
+    s2_animation* animation = nullptr;
+    ~AnimationHandle() { s2_animation_free(animation); }
+};
+
+} // namespace
+
+TEST_CASE("synthetic animation samples position and scale channels")
+{
+    const std::vector<uint8_t> bytes = make_resource({
+        {S2_BLOCK_MVTX, make_vertices()},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(kMdat)},
+        {S2_BLOCK_CTRL, text_bytes(kCtrl)},
+        {S2_BLOCK_ANIM, text_bytes(make_anim_text())},
+        {S2_BLOCK_AGRAPH, text_bytes(kDecodeKey)},
+        {S2_BLOCK_DATA, text_bytes(kData)},
+    });
+
+    ResourceHandle resource;
+    s2_error error{};
+    REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), "synthetic.vmdl_c", &resource.resource,
+                                    &error) == S2_OK);
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+
+    AnimationHandle animation;
+    REQUIRE(s2_animation_from_model(model.model, &animation.animation, &error) == S2_OK);
+    REQUIRE(s2_animation_clip_count(animation.animation) == 1);
+    CHECK(s2_animation_bone_count(animation.animation) == 2);
+
+    const char* name = nullptr;
+    float fps = 0.0f;
+    uint32_t frames = 0;
+    float duration = 0.0f;
+    REQUIRE(s2_animation_clip_info(animation.animation, 0, &name, &fps, &frames, &duration, &error) == S2_OK);
+    REQUIRE(name != nullptr);
+    CHECK(std::string(name) == "test");
+    CHECK(fps == doctest::Approx(2.0f));
+    CHECK(frames == 3);
+    CHECK(duration == doctest::Approx(1.0f));
+
+    std::array<float, 32> world{};
+
+    SUBCASE("first frame")
+    {
+        REQUIRE(s2_animation_sample(animation.animation, 0, 0.0f, world.data(), world.size(), &error) == S2_OK);
+        CHECK(world[12] == doctest::Approx(0.0f));        // root at origin
+        CHECK(world[16 + 12] == doctest::Approx(1.0f));   // child local x = 1
+        CHECK(world[16 + 0] == doctest::Approx(1.0f));    // child scale 1
+    }
+
+    SUBCASE("middle frame")
+    {
+        REQUIRE(s2_animation_sample(animation.animation, 0, 0.5f, world.data(), world.size(), &error) == S2_OK);
+        CHECK(world[16 + 12] == doctest::Approx(2.0f));
+        CHECK(world[16 + 0] == doctest::Approx(2.0f));
+    }
+
+    SUBCASE("interpolated halfway between frames")
+    {
+        REQUIRE(s2_animation_sample(animation.animation, 0, 0.25f, world.data(), world.size(), &error) == S2_OK);
+        CHECK(world[16 + 12] == doctest::Approx(1.5f));
+        CHECK(world[16 + 0] == doctest::Approx(1.5f));
+    }
+
+    SUBCASE("looping wraps at duration")
+    {
+        REQUIRE(s2_animation_sample(animation.animation, 0, 1.0f, world.data(), world.size(), &error) == S2_OK);
+        CHECK(world[16 + 12] == doctest::Approx(1.0f));
+    }
+
+    SUBCASE("undersized output is rejected")
+    {
+        CHECK(s2_animation_sample(animation.animation, 0, 0.0f, world.data(), 8, &error) == S2_ERR_BOUNDS);
+        CHECK(s2_animation_sample(animation.animation, 9, 0.0f, world.data(), world.size(), &error) ==
+              S2_ERR_BOUNDS);
+    }
+}

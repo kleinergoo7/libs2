@@ -97,7 +97,24 @@ Everything below is verified against a real Counter-Strike 2 installation
   (a throwing callback is caught by the pool and its buffer released).
 - Not yet: full transitive closure API with cycle reporting.
 
-## Maps / animation / sound
+## Animation
 
-Not implemented yet (milestones 6+). VPK entries of those types are listed
+- Embedded legacy animation (ANIM + AGRP decode key via CTRL
+  `embedded_animation`) is decoded: all twelve `CCompressed*` segment
+  codecs (static/full/delta/anim float, vector3, quaternion, bool),
+  channel remapping against the model skeleton, frame blocks, and
+  sampling with interpolation, looping wrap, clamp, and additive
+  composition over the bind pose. `s2_animation_sample` returns bone
+  world matrices.
+- Binary KV3 blobs (LZ4 chained frames, Zstd, uncompressed) are
+  supported, which ANIM segments require.
+- Limitations: clips are enumerated from the ANIM block directly
+  (ASEQ sequence metadata, blends and pose parameters are not decoded);
+  flex (morph) and user/material channels are skipped; root motion is
+  not applied; the newer AnimGraph2 clip format (`vnmclip_c` CNmClip)
+  is not yet decoded.
+
+## Maps / sound
+
+Not implemented yet. VPK entries of those types are listed
 but not decoded.
