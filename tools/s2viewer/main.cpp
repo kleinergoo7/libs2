@@ -83,9 +83,37 @@ struct GpuMesh {
     Mat4 model_matrix = identity();
     uint64_t lod_mask = 0;
     uint64_t group_mask = 0;
+    bool skinned = false;
     float bounds_min[3] = {0, 0, 0};
     float bounds_max[3] = {0, 0, 0};
 };
+
+struct WorldBounds {
+    viewer::Vec3 min{1e30f, 1e30f, 1e30f};
+    viewer::Vec3 max{-1e30f, -1e30f, -1e30f};
+};
+
+// Mesh bounds are stored in source space; transform the eight corners by the
+// mesh's model matrix to get a world-space AABB.
+WorldBounds mesh_world_bounds(const GpuMesh& mesh)
+{
+    WorldBounds bounds;
+    for (int corner = 0; corner < 8; ++corner) {
+        const viewer::Vec3 p{
+            (corner & 1) != 0 ? mesh.bounds_max[0] : mesh.bounds_min[0],
+            (corner & 2) != 0 ? mesh.bounds_max[1] : mesh.bounds_min[1],
+            (corner & 4) != 0 ? mesh.bounds_max[2] : mesh.bounds_min[2],
+        };
+        const viewer::Vec3 transformed = viewer::transform_point(mesh.model_matrix, p);
+        bounds.min.x = std::min(bounds.min.x, transformed.x);
+        bounds.min.y = std::min(bounds.min.y, transformed.y);
+        bounds.min.z = std::min(bounds.min.z, transformed.z);
+        bounds.max.x = std::max(bounds.max.x, transformed.x);
+        bounds.max.y = std::max(bounds.max.y, transformed.y);
+        bounds.max.z = std::max(bounds.max.z, transformed.z);
+    }
+    return bounds;
+}
 
 struct Scene {
     std::vector<GpuMesh> meshes;
@@ -109,6 +137,7 @@ uniform mat4 projection;
 out vec3 v_world_pos;
 out vec3 v_normal;
 out vec3 v_tangent;
+out float v_handedness;
 out vec2 v_uv;
 void main()
 {
@@ -121,6 +150,7 @@ void main()
     mat3 m = mat3(model) * mat3(skin);
     v_normal = m * normal;
     v_tangent = m * tangent.xyz;
+    v_handedness = tangent.w;
     v_uv = uv;
     gl_Position = projection * view * world;
 }
@@ -131,6 +161,7 @@ const char* kFragmentShader = R"GLSL(
 in vec3 v_world_pos;
 in vec3 v_normal;
 in vec3 v_tangent;
+in float v_handedness;
 in vec2 v_uv;
 uniform sampler2D albedo;
 uniform sampler2D normal_map;
@@ -146,7 +177,7 @@ void main()
     vec3 n = normalize(v_normal);
     vec3 t = v_tangent - n * dot(n, v_tangent);
     t = length(t) > 1e-5 ? normalize(t) : normalize(cross(n, vec3(0.0, 1.0, 0.0)));
-    vec3 b = cross(n, t);
+    vec3 b = cross(n, t) * v_handedness;
     vec3 sampled = uTextureEnabled > 0.5 ? texture(albedo, v_uv).rgb : vec3(0.6);
     vec3 nm = uNormalEnabled > 0.5 ? texture(normal_map, v_uv).xyz * 2.0 - 1.0 : vec3(0.0, 0.0, 1.0);
     vec3 N = normalize(t * nm.x + b * nm.y + n * nm.z);
@@ -422,7 +453,8 @@ int main(int argc, char** argv)
         std::string("usage: ") + argv[0] +
         " [--vpk pak01_dir.vpk] [--screenshot out.png] [--width W] [--height H] [--hud] "
         "[--wireframe] [--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
-        "[--sequence NAME --pose P0 --pose1 P1] [--root-motion] "
+        "[--ag2 PATH --flex NAME=WEIGHT] [--sequence NAME --pose P0 --pose1 P1] "
+        "[--root-motion] [--list-clips] [--list-sequences] "
         "[model | --map NAME [--map-limit N]]\n";
 
     for (int i = 1; i < argc; ++i) {
@@ -627,27 +659,41 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    XSetWindowAttributes window_attrs{};
-    window_attrs.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
-                              PointerMotionMask | StructureNotifyMask;
-    Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, width, height, 1,
-                                        BlackPixel(display, DefaultScreen(display)),
-                                        WhitePixel(display, DefaultScreen(display)));
-    XSelectInput(display, window, window_attrs.event_mask);
-    XMapWindow(display, window);
-    XStoreName(display, window, "s2viewer");
-
-    static int visual_attribs[] = {GLX_RGBA,          GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE,   24,
-                                   GLX_RED_SIZE,      8,                GLX_GREEN_SIZE,   8,
-                                   GLX_BLUE_SIZE,     8,                GLX_SAMPLE_BUFFERS, 1,
-                                   GLX_SAMPLES,       4,                None};
-    XVisualInfo* visual = glXChooseVisual(display, DefaultScreen(display), visual_attribs);
+    // Window. Pick the GLX visual first: the window and the context must use
+    // the same visual, and MSAA is only a preference.
+    const int screen = DefaultScreen(display);
+    static int msaa_attribs[] = {GLX_RGBA,       GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE,   24,
+                                 GLX_RED_SIZE,   8,                GLX_GREEN_SIZE,   8,
+                                 GLX_BLUE_SIZE,  8,                GLX_SAMPLE_BUFFERS, 1,
+                                 GLX_SAMPLES,    4,                None};
+    static int plain_attribs[] = {GLX_RGBA,      GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE,   24,
+                                  GLX_RED_SIZE,  8,                GLX_GREEN_SIZE,   8,
+                                  GLX_BLUE_SIZE, 8,                None};
+    XVisualInfo* visual = glXChooseVisual(display, screen, msaa_attribs);
+    if (visual == nullptr) {
+        visual = glXChooseVisual(display, screen, plain_attribs);
+    }
     if (visual == nullptr) {
         std::fprintf(stderr, "no suitable GLX visual\n");
         XCloseDisplay(display);
         cleanup();
         return 1;
     }
+
+    XSetWindowAttributes window_attrs{};
+    window_attrs.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
+                              PointerMotionMask | StructureNotifyMask;
+    window_attrs.colormap = XCreateColormap(display, RootWindow(display, visual->screen),
+                                           visual->visual, AllocNone);
+    window_attrs.background_pixel = BlackPixel(display, visual->screen);
+    Window window = XCreateWindow(display, RootWindow(display, visual->screen), 0, 0,
+                                  static_cast<unsigned int>(width),
+                                  static_cast<unsigned int>(height), 1, visual->depth, InputOutput,
+                                  visual->visual, CWEventMask | CWColormap | CWBackPixel,
+                                  &window_attrs);
+    XMapWindow(display, window);
+    XStoreName(display, window, "s2viewer");
+
     GLXContext context = glXCreateContext(display, visual, nullptr, GL_TRUE);
     XFree(visual);
     glXMakeCurrent(display, window, context);
@@ -709,6 +755,13 @@ int main(int argc, char** argv)
         gpu.material = view.material_path != nullptr ? view.material_path : "";
         gpu.lod_mask = view.lod_mask;
         gpu.group_mask = view.mesh_group_mask;
+        gpu.skinned = view.blend_count > 0;
+        // Maps don't expose a LOD count; derive it from the mesh masks.
+        uint32_t lod_bits = 0;
+        for (uint64_t mask = view.lod_mask; mask != 0; mask >>= 1) {
+            ++lod_bits;
+        }
+        lod_level_count = std::max(lod_level_count, lod_bits);
         for (int c = 0; c < 3; ++c) {
             gpu.bounds_min[c] = view.bounds_min[c];
             gpu.bounds_max[c] = view.bounds_max[c];
@@ -1117,8 +1170,38 @@ int main(int argc, char** argv)
     int current_width = width;
     int current_height = height;
     bool dragging = false;
+    bool moved_since_press = false;
     int last_x = 0;
     int last_y = 0;
+    int press_x = 0;
+    int press_y = 0;
+    int selected_mesh = -1;
+
+    // CPU picking: cast the cursor ray against world-space mesh bounds and
+    // keep the nearest visible hit.
+    auto pick_mesh = [&](int x, int y) {
+        const viewer::Ray ray = camera.ray_from_screen(
+            static_cast<float>(x), static_cast<float>(y), static_cast<float>(current_width),
+            static_cast<float>(current_height));
+        float best_distance = 1e30f;
+        int picked = -1;
+        for (size_t i = 0; i < scene.meshes.size(); ++i) {
+            const GpuMesh& mesh = scene.meshes[i];
+            const bool lod_ok = mesh.lod_mask == 0 || ((mesh.lod_mask >> lod_level) & 1ull) != 0;
+            const bool group_ok =
+                mesh.group_mask == 0 || group_mask == 0 || (mesh.group_mask & group_mask) != 0;
+            if (!lod_ok || !group_ok) {
+                continue;
+            }
+            const WorldBounds world = mesh_world_bounds(mesh);
+            const float distance = viewer::ray_aabb(ray, world.min, world.max);
+            if (distance >= 0.0f && distance < best_distance) {
+                best_distance = distance;
+                picked = static_cast<int>(i);
+            }
+        }
+        return picked;
+    };
 
     auto render_frame = [&](bool swap_buffers = true) {
         sample_to_skin();
@@ -1158,27 +1241,17 @@ int main(int argc, char** argv)
             viewer::Frustum::from_view_projection(viewer::multiply(projection, view));
         for (const GpuMesh& mesh : scene.meshes) {
             const bool lod_ok = mesh.lod_mask == 0 || ((mesh.lod_mask >> lod_level) & 1ull) != 0;
-            const bool group_ok = mesh.group_mask == 0 || (mesh.group_mask & group_mask) != 0;
+            // A zero group mask means "not configured" (maps don't expose a
+            // default), so it must not filter anything out.
+            const bool group_ok =
+                mesh.group_mask == 0 || group_mask == 0 || (mesh.group_mask & group_mask) != 0;
             if (!lod_ok || !group_ok) {
                 continue;
             }
-            viewer::Vec3 world_min{1e30f, 1e30f, 1e30f};
-            viewer::Vec3 world_max{-1e30f, -1e30f, -1e30f};
-            for (int corner = 0; corner < 8; ++corner) {
-                const viewer::Vec3 p{
-                    (corner & 1) != 0 ? mesh.bounds_max[0] : mesh.bounds_min[0],
-                    (corner & 2) != 0 ? mesh.bounds_max[1] : mesh.bounds_min[1],
-                    (corner & 4) != 0 ? mesh.bounds_max[2] : mesh.bounds_min[2],
-                };
-                const viewer::Vec3 transformed = viewer::transform_point(mesh.model_matrix, p);
-                world_min.x = std::min(world_min.x, transformed.x);
-                world_min.y = std::min(world_min.y, transformed.y);
-                world_min.z = std::min(world_min.z, transformed.z);
-                world_max.x = std::max(world_max.x, transformed.x);
-                world_max.y = std::max(world_max.y, transformed.y);
-                world_max.z = std::max(world_max.z, transformed.z);
-            }
-            if (!frustum.contains_aabb(world_min, world_max)) {
+            const WorldBounds world = mesh_world_bounds(mesh);
+            // Skinned meshes are culled against their bind pose, which can be
+            // far from the animated pose; keep them always.
+            if (!mesh.skinned && !frustum.contains_aabb(world.min, world.max)) {
                 continue;
             }
             gl.uniform_matrix4fv(loc_model, 1, GL_FALSE, mesh.model_matrix.data());
@@ -1206,12 +1279,14 @@ int main(int argc, char** argv)
             gl.use_program(program);
         }
 
-        const auto draw_overlay_lines = [&](const std::vector<float>& vertices, float r, float g, float b) {
+        const auto draw_overlay_lines = [&](const std::vector<float>& vertices, float r, float g, float b,
+                                            bool source_space = true) {
             if (vertices.empty()) {
                 return;
             }
             gl.use_program(line_program);
-            const Mat4 mvp = viewer::multiply(viewer::multiply(projection, view), source_to_y_up());
+            const Mat4 overlay_model = source_space ? source_to_y_up() : identity();
+            const Mat4 mvp = viewer::multiply(viewer::multiply(projection, view), overlay_model);
             gl.uniform_matrix4fv(loc_line_mvp, 1, GL_FALSE, mvp.data());
             gl.uniform4f(loc_line_color, r, g, b, 1.0f);
             gl.bind_vertex_array(overlay_vao);
@@ -1254,6 +1329,24 @@ int main(int argc, char** argv)
             }
             draw_overlay_lines(lines, 0.2f, 0.8f, 1.0f);
         }
+        if (selected_mesh >= 0 && static_cast<size_t>(selected_mesh) < scene.meshes.size()) {
+            const WorldBounds world = mesh_world_bounds(scene.meshes[static_cast<size_t>(selected_mesh)]);
+            const viewer::Vec3 corners[8] = {
+                {world.min.x, world.min.y, world.min.z}, {world.max.x, world.min.y, world.min.z},
+                {world.min.x, world.max.y, world.min.z}, {world.max.x, world.max.y, world.min.z},
+                {world.min.x, world.min.y, world.max.z}, {world.max.x, world.min.y, world.max.z},
+                {world.min.x, world.max.y, world.max.z}, {world.max.x, world.max.y, world.max.z},
+            };
+            static const int edges[12][2] = {{0, 1}, {1, 3}, {3, 2}, {2, 0}, {4, 5}, {5, 7},
+                                             {7, 6}, {6, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+            std::vector<float> lines;
+            for (const auto& edge : edges) {
+                const viewer::Vec3& a = corners[edge[0]];
+                const viewer::Vec3& b = corners[edge[1]];
+                lines.insert(lines.end(), {a.x, a.y, a.z, b.x, b.y, b.z});
+            }
+            draw_overlay_lines(lines, 1.0f, 0.85f, 0.2f, false);
+        }
         if (show_hud) {
             ui.begin(current_width, current_height);
             std::string asset_label = map != nullptr ? "map " + map_name : model_path;
@@ -1273,12 +1366,14 @@ int main(int argc, char** argv)
                               asset_label.c_str(), lod_level,
                               static_cast<unsigned long long>(group_mask));
             }
-            ui.panel(8, 8, 780, 34, 0.03f, 0.04f, 0.05f, 0.7f);
+            const float hud_width = std::min(780.0f, static_cast<float>(current_width) - 16.0f);
+            ui.panel(8, 8, hud_width, 34, 0.03f, 0.04f, 0.05f, 0.7f);
             ui.text(14, 15, status, 0.92f, 0.93f, 0.95f, 1.6f);
 
             const char* help_lines[] = {
                 "h: toggle help",
                 "mouse drag: orbit / look",
+                "click: pick mesh",
                 "wheel: zoom",
                 "f: fly / orbit camera",
                 "space: play / pause",
@@ -1294,7 +1389,8 @@ int main(int argc, char** argv)
             };
             const int help_count = static_cast<int>(sizeof(help_lines) / sizeof(help_lines[0]));
             if (show_help) {
-                ui.panel(8, 50, 400, static_cast<float>(help_count) * 20.0f + 14.0f, 0.03f, 0.04f,
+                const float help_width = std::min(400.0f, static_cast<float>(current_width) - 16.0f);
+                ui.panel(8, 50, help_width, static_cast<float>(help_count) * 20.0f + 14.0f, 0.03f, 0.04f,
                          0.05f, 0.85f);
                 for (int line = 0; line < help_count; ++line) {
                     ui.text(16, 58 + static_cast<float>(line) * 20.0f, help_lines[line], 0.85f, 0.87f,
@@ -1356,8 +1452,11 @@ int main(int argc, char** argv)
         case ButtonPress:
             if (event.xbutton.button == Button1) {
                 dragging = true;
+                moved_since_press = false;
                 last_x = event.xbutton.x;
                 last_y = event.xbutton.y;
+                press_x = event.xbutton.x;
+                press_y = event.xbutton.y;
             } else if (event.xbutton.button == Button4) {
                 camera.zoom(0.9f);
                 render_frame();
@@ -1367,12 +1466,25 @@ int main(int argc, char** argv)
             }
             break;
         case ButtonRelease:
-            if (event.xbutton.button == Button1) {
+            if (event.xbutton.button == Button1 && dragging) {
                 dragging = false;
+                if (!moved_since_press) {
+                    selected_mesh = pick_mesh(event.xbutton.x, event.xbutton.y);
+                    if (selected_mesh >= 0) {
+                        std::printf("picked mesh %d: %s\n", selected_mesh,
+                                    scene.meshes[static_cast<size_t>(selected_mesh)].material.c_str());
+                    } else {
+                        std::printf("picked nothing\n");
+                    }
+                    render_frame();
+                }
             }
             break;
         case MotionNotify:
             if (dragging) {
+                if (std::abs(event.xmotion.x - press_x) + std::abs(event.xmotion.y - press_y) > 4) {
+                    moved_since_press = true;
+                }
                 if (camera.mode() == Camera::Mode::Fly) {
                     camera.fly_look(static_cast<float>(event.xmotion.x - last_x),
                                     static_cast<float>(event.xmotion.y - last_y));
@@ -1440,7 +1552,9 @@ int main(int argc, char** argv)
             } else if (key == XK_h) {
                 show_help = !show_help;
             } else if (key == XK_g) {
-                if (group_mask != 0) {
+                if (group_mask == 0) {
+                    group_mask = 1;
+                } else {
                     const uint64_t next = group_mask << 1;
                     group_mask = next == 0 ? 1 : next;
                 }

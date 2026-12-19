@@ -66,14 +66,14 @@ committed to this repository.**
 
 Drag to orbit, mouse wheel to zoom, `Esc`/`q` to quit. `--width`/`--height`
 size the window (and the screenshot), and `--hud` forces the HUD into
-screenshots. Screenshot mode renders one frame headlessly and exits — used for
-validation.
+screenshots. Screenshot mode renders one frame and exits (it still needs an X
+display) — used for validation.
 
 Runtime keys: `h` toggles the help overlay, `f` switches between orbit and fly
 cameras, `space` plays/pauses animation, `n`/`p` cycle clips, `[`/`]` change
 speed, `,`/`.` step one frame, `w` wireframe, `t` textures, `m` normal maps,
 `d` grid, `b` skeleton, `e` entity markers, `l`/`L` step LODs and `g` cycles
-mesh groups.
+mesh groups. Left-clicking picks the nearest mesh and highlights its bounds.
 
 ## Inspector
 

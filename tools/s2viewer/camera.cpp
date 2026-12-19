@@ -39,7 +39,13 @@ void Camera::toggle_mode()
         m_fly_forward = normalize(to_target);
         m_mode = Mode::Fly;
     } else {
-        m_target = target();
+        // Reconstruct orbit angles from the current eye so the view does not
+        // jump when leaving fly mode.
+        m_target = m_fly_position + m_fly_forward * m_distance;
+        const Vec3 back = m_fly_position - m_target;
+        m_distance = std::max(length(back), 0.01f);
+        m_pitch = std::asin(std::clamp(back.y / m_distance, -1.0f, 1.0f));
+        m_yaw = std::atan2(back.x, back.z);
         m_mode = Mode::Orbit;
     }
 }

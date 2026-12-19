@@ -115,6 +115,20 @@ TEST_CASE("fly mode toggles and preserves the viewed point")
     CHECK(camera.mode() == Camera::Mode::Orbit);
 }
 
+TEST_CASE("leaving fly mode preserves the eye position")
+{
+    Camera camera;
+    camera.set_bounds(unit_bounds());
+    camera.reset();
+    camera.toggle_mode();
+    camera.fly_look(120.0f, -40.0f);
+    camera.fly_move({0.5f, 0.0f, -0.5f}, 1.5f);
+    const Vec3 eye_before = camera.eye();
+    camera.toggle_mode();
+    CHECK(camera.mode() == Camera::Mode::Orbit);
+    CHECK(length(camera.eye() - eye_before) < 1e-3f);
+}
+
 TEST_CASE("frustum culling keeps visible boxes and drops others")
 {
     Camera camera;

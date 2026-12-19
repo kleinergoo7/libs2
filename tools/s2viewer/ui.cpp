@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace viewer {
@@ -45,6 +46,7 @@ GLuint compile_shader(const GlFunctions& gl, GLenum type, const char* source)
         GLsizei length = 0;
         gl.get_shader_info_log(shader, sizeof(log), &length, log);
         std::fprintf(stderr, "ui shader failed:\n%s\n", log);
+        std::exit(1);
     }
     return shader;
 }
@@ -60,6 +62,15 @@ void Ui::init(const GlFunctions& gl)
     gl.attach_shader(program_, vertex);
     gl.attach_shader(program_, fragment);
     gl.link_program(program_);
+    GLint link_status = 0;
+    gl.get_program_iv(program_, GL_LINK_STATUS, &link_status);
+    if (link_status == GL_FALSE) {
+        char log[2048];
+        GLsizei length = 0;
+        gl.get_program_info_log(program_, sizeof(log), &length, log);
+        std::fprintf(stderr, "ui program link failed:\n%s\n", log);
+        std::exit(1);
+    }
     gl.delete_shader(vertex);
     gl.delete_shader(fragment);
 
@@ -152,7 +163,13 @@ void Ui::end()
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_DEPTH_TEST);
+    // Wireframe is a global polygon mode; keep it from turning HUD quads
+    // into outlines.
+    GLint polygon_mode[2] = {GL_FILL, GL_FILL};
+    glGetIntegerv(GL_POLYGON_MODE, polygon_mode);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     gl.draw_arrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices_.size()));
+    glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_mode[0]));
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
 
