@@ -92,8 +92,8 @@ inline Mat4 source_to_y_up()
 {
     Mat4 m = identity();
     m[5] = 0.0f;
-    m[6] = 1.0f;
-    m[9] = -1.0f;
+    m[6] = -1.0f;
+    m[9] = 1.0f;
     m[10] = 0.0f;
     return m;
 }

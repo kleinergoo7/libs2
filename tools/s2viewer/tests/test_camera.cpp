@@ -129,6 +129,21 @@ TEST_CASE("leaving fly mode preserves the eye position")
     CHECK(length(camera.eye() - eye_before) < 1e-3f);
 }
 
+TEST_CASE("source to y-up maps Source Z to world up")
+{
+    const Mat4 m = source_to_y_up();
+    const Vec3 up = transform_point(m, {0.0f, 0.0f, 1.0f});
+    CHECK(up.x == doctest::Approx(0.0f));
+    CHECK(up.y == doctest::Approx(1.0f));
+    CHECK(up.z == doctest::Approx(0.0f));
+    const Vec3 forward = transform_point(m, {1.0f, 0.0f, 0.0f});
+    CHECK(forward.x == doctest::Approx(1.0f));
+    const Vec3 left = transform_point(m, {0.0f, 1.0f, 0.0f});
+    CHECK(left.z == doctest::Approx(-1.0f));
+    // Right-handed, so the mapping is a rotation and not a mirror.
+    CHECK(dot(cross(forward, left), up) == doctest::Approx(1.0f));
+}
+
 TEST_CASE("frustum culling keeps visible boxes and drops others")
 {
     Camera camera;
