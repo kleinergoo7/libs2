@@ -472,10 +472,32 @@ int main(int argc, char** argv)
     const size_t mesh_count = s2_model_mesh_count(model);
     std::printf("model '%s': %zu meshes\n", model_path.c_str(), mesh_count);
 
-    // Bounds over every mesh, in Y-up space.
+    const uint64_t default_group_mask = s2_model_default_mesh_group_mask(model);
+    std::vector<size_t> selected;
+    for (size_t i = 0; i < mesh_count; ++i) {
+        s2_mesh_view view{};
+        if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
+            continue;
+        }
+        const bool lod_ok = s2_model_mesh_in_lod(model, view.mesh_index, 0);
+        const bool group_ok =
+            view.mesh_group_mask == 0 || (view.mesh_group_mask & default_group_mask) != 0;
+        if (lod_ok && group_ok) {
+            selected.push_back(i);
+        }
+    }
+    if (selected.empty()) {
+        for (size_t i = 0; i < mesh_count; ++i) {
+            selected.push_back(i);
+        }
+    }
+    std::printf("rendering %zu of %zu meshes (LOD 0, default mesh groups)\n", selected.size(),
+                mesh_count);
+
+    // Bounds over the selected meshes, in Y-up space.
     float overall_min[3] = {1e30f, 1e30f, 1e30f};
     float overall_max[3] = {-1e30f, -1e30f, -1e30f};
-    for (size_t i = 0; i < mesh_count; ++i) {
+    for (size_t i : selected) {
         s2_mesh_view view{};
         if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
             std::fprintf(stderr, "mesh %zu: %s\n", i, error.message);
@@ -543,20 +565,7 @@ int main(int argc, char** argv)
         scene.radius = 1.0f;
     }
 
-    // First slice: show the highest-detail draw call (most indices). Proper
-    // LOD selection arrives with the model's LOD API in a later milestone.
-    size_t best_mesh = 0;
-    size_t best_indices = 0;
-    for (size_t i = 0; i < mesh_count; ++i) {
-        s2_mesh_view view{};
-        if (s2_model_mesh_at(model, i, &view, &error) == S2_OK && view.index_count > best_indices) {
-            best_indices = view.index_count;
-            best_mesh = i;
-        }
-    }
-    std::printf("rendering mesh %zu (%zu indices)\n", best_mesh, best_indices);
-
-    for (size_t i = best_mesh; i <= best_mesh; ++i) {
+    for (size_t i : selected) {
         s2_mesh_view view{};
         if (s2_model_mesh_at(model, i, &view, &error) != S2_OK) {
             continue;

@@ -140,6 +140,15 @@ const char* kMdatTemplate = R"KV3({
     ]
 })KV3";
 
+const char* kData = R"KV3({
+    m_refMeshes = ["", "models/ref_mesh.vmesh"]
+    m_refLODGroupMasks = [1, 2]
+    m_lodGroupSwitchDistances = [0, 100]
+    m_refMeshGroupMasks = [1]
+    m_meshGroups = ["body_@a", "body_@b"]
+    m_nDefaultMeshGroupMask = 1
+})KV3";
+
 std::string format_text(const char* templ, int value)
 {
     char buffer[4096];
@@ -170,6 +179,7 @@ std::vector<uint8_t> make_model_resource(int vertex_block_index, int primitive_t
         {S2_BLOCK_MIDX, make_indices()},
         {S2_BLOCK_MDAT, text_bytes(mdat.c_str())},
         {S2_BLOCK_CTRL, text_bytes(ctrl.c_str())},
+        {S2_BLOCK_DATA, text_bytes(kData)},
     });
 }
 
@@ -224,6 +234,53 @@ TEST_CASE("synthetic model decodes one quad mesh")
     CHECK(mesh.bounds_max[0] == doctest::Approx(1.0f));
     CHECK(mesh.bounds_max[1] == doctest::Approx(1.0f));
     CHECK(mesh.bounds_max[2] == doctest::Approx(0.0f));
+    CHECK(mesh.mesh_index == 0);
+    CHECK(mesh.lod_mask == 1);
+    CHECK(mesh.mesh_group_mask == 1);
+
+    SUBCASE("LOD levels, switch distances and selection")
+    {
+        CHECK(s2_model_lod_level_count(model.model) == 2);
+        float distance = 0.0f;
+        REQUIRE(s2_model_lod_switch_distance(model.model, 1, &distance, &error) == S2_OK);
+        CHECK(distance == doctest::Approx(100.0f));
+        CHECK(s2_model_lod_switch_distance(model.model, 5, &distance, &error) == S2_ERR_BOUNDS);
+
+        CHECK(s2_model_select_lod(model.model, 50.0f) == 0);
+        CHECK(s2_model_select_lod(model.model, 150.0f) == 1);
+
+        CHECK(s2_model_mesh_count_for_lod(model.model, 0) == 1);
+        CHECK(s2_model_mesh_count_for_lod(model.model, 1) == 0);
+        CHECK(s2_model_mesh_lod_mask(model.model, 0) == 1);
+        CHECK(s2_model_mesh_lod_mask(model.model, 1) == 2);
+        CHECK(s2_model_mesh_in_lod(model.model, 0, 0));
+        CHECK(!s2_model_mesh_in_lod(model.model, 0, 1));
+        CHECK(s2_model_mesh_in_lod(model.model, 7, 3)); // no entry: everywhere
+    }
+
+    SUBCASE("mesh groups and referenced meshes")
+    {
+        CHECK(s2_model_default_mesh_group_mask(model.model) == 1);
+        CHECK(s2_model_mesh_group_count(model.model) == 2);
+        const char* group_name = nullptr;
+        REQUIRE(s2_model_mesh_group_name_at(model.model, 1, &group_name, &error) == S2_OK);
+        REQUIRE(group_name != nullptr);
+        CHECK(std::string(group_name) == "body_@b");
+        CHECK(s2_model_mesh_group_name_at(model.model, 9, &group_name, &error) == S2_ERR_BOUNDS);
+
+        CHECK(s2_model_reference_mesh_count(model.model) == 1);
+        int32_t ref_index = -1;
+        uint64_t ref_mask = 0;
+        const char* ref_name = nullptr;
+        REQUIRE(s2_model_reference_mesh_at(model.model, 0, &ref_index, &ref_mask, &ref_name, &error) ==
+                S2_OK);
+        CHECK(ref_index == 1);
+        CHECK(ref_mask == 2);
+        REQUIRE(ref_name != nullptr);
+        CHECK(std::string(ref_name) == "models/ref_mesh.vmesh");
+        CHECK(s2_model_reference_mesh_at(model.model, 4, &ref_index, &ref_mask, &ref_name, &error) ==
+              S2_ERR_BOUNDS);
+    }
 
     SUBCASE("second access returns the cached mesh")
     {

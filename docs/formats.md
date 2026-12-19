@@ -56,10 +56,15 @@ Everything below is verified against a real Counter-Strike 2 installation
   R32_UINT v2, R8G8B8A8_UNORM v1), `TEXCOORD0` (R32G32_FLOAT, R16G16_FLOAT,
   R16G16_UNORM, R16G16_SNORM, R16G16_SINT, R16G16_UINT, R8G8B8A8_UNORM).
 - Indexed (u16/u32) and non-indexed triangle draw calls.
+- LOD tables (`m_refLODGroupMasks`, switch distances) with mask, per-level
+  counts and metric-based selection (`s2_model_select_lod`); mesh-group
+  masks plus the default group mask (`m_nDefaultMeshGroupMask`) are exposed
+  per mesh, and the viewer selects LOD 0 in the default groups.
+- Referenced external meshes (`m_refMeshes`) are listed with mesh index,
+  LOD mask and resource name; decoding those separate `vmesh_c` resources
+  is left to caller composition through an asset source.
 - **Not yet:** skinning/blend attributes are parsed by layout but not
-  applied (bind pose), morphs, meshlets (`MSLT`), tools buffers, LOD
-  selection API (viewer picks the largest draw call as a heuristic),
-  referenced external meshes (`m_refMeshes`).
+  applied (bind pose), morphs, meshlets (`MSLT`), tools buffers.
 
 ## Materials (VMAT)
 

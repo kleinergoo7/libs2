@@ -8,6 +8,7 @@
 #include <libs2/s2_kv3.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -168,6 +169,7 @@ struct DrawCall {
 
 struct EmbeddedMesh {
     std::string name;
+    int32_t mesh_index = -1;
     int32_t data_block = -1;
     std::vector<BufferDescriptor> vertex_buffers;
     std::vector<BufferDescriptor> index_buffers;
@@ -186,6 +188,9 @@ struct DecodedMesh {
     float bounds_min[3] = {0, 0, 0};
     float bounds_max[3] = {0, 0, 0};
     std::string material;
+    int32_t mesh_index = -1;
+    uint64_t lod_mask = 0;
+    uint64_t mesh_group_mask = 0;
     bool has_normals = false;
     bool has_uvs = false;
 };
@@ -200,6 +205,20 @@ struct ModelSlot {
 struct s2_model {
     uint32_t magic = kMagic;
     s2_resource* resource = nullptr;
+
+    struct ReferenceMesh {
+        int32_t mesh_index = -1;
+        uint64_t lod_mask = 0;
+        std::string name;
+    };
+
+    std::vector<uint64_t> lod_masks;
+    std::vector<float> lod_switch_distances;
+    std::vector<uint64_t> mesh_group_masks;
+    uint64_t default_mesh_group_mask = 0;
+    std::vector<std::string> mesh_group_names;
+    std::vector<ReferenceMesh> reference_meshes;
+
     std::vector<EmbeddedMesh> embedded;
     std::vector<ModelSlot> slots;
     mutable std::mutex mutex;
@@ -515,6 +534,63 @@ int64_t parse_primitive_type(s2_kv3_value value)
     return kv_int(value);
 }
 
+std::vector<uint64_t> read_u64_array(s2_kv3* document, const std::optional<s2_kv3_value>& value)
+{
+    std::vector<uint64_t> result;
+    for (s2_kv3_value item : kv_array(document, value)) {
+        result.push_back(static_cast<uint64_t>(kv_int(item)));
+    }
+    return result;
+}
+
+// Reads LOD masks, switch distances, mesh-group tables and referenced
+// meshes from the model's DATA block. Models without a DATA block simply
+// declare none of this.
+void parse_model_info(s2_model& model)
+{
+    s2_kv3* document = nullptr;
+    s2_error error{};
+    const s2_result result = s2_resource_data_kv3(model.resource, &document, &error);
+    if (result == S2_ERR_NOT_FOUND) {
+        return;
+    }
+    if (result != S2_OK) {
+        s2::fail(result, std::string("cannot parse model DATA block: ") + error.message);
+    }
+    struct DocumentGuard {
+        s2_kv3* document;
+        ~DocumentGuard() { s2_kv3_free(document); }
+    } guard{document};
+
+    const s2_kv3_value root = kv_root(document);
+    if (root.type != S2_KV3_OBJECT) {
+        return;
+    }
+
+    model.lod_masks = read_u64_array(document, kv_get(document, root, "m_refLODGroupMasks"));
+    model.lod_switch_distances =
+        read_floats_array(document, kv_get(document, root, "m_lodGroupSwitchDistances"));
+    model.mesh_group_masks = read_u64_array(document, kv_get(document, root, "m_refMeshGroupMasks"));
+    if (auto value = kv_get(document, root, "m_nDefaultMeshGroupMask")) {
+        model.default_mesh_group_mask = static_cast<uint64_t>(kv_int(*value));
+    }
+    for (s2_kv3_value item : kv_array(document, kv_get(document, root, "m_meshGroups"))) {
+        model.mesh_group_names.push_back(kv_string(item));
+    }
+    const auto ref_meshes = kv_array(document, kv_get(document, root, "m_refMeshes"));
+    for (size_t i = 0; i < ref_meshes.size(); ++i) {
+        std::string name = kv_string(ref_meshes[i]);
+        if (name.empty()) {
+            continue; // slot filled by an embedded mesh
+        }
+        s2_model::ReferenceMesh reference;
+        reference.mesh_index = static_cast<int32_t>(i);
+        reference.lod_mask = i < model.lod_masks.size() ? model.lod_masks[i] : 0;
+        reference.name = std::move(name);
+        model.reference_meshes.push_back(std::move(reference));
+    }
+}
+
 void parse_embedded_meshes(s2_model& model)
 {
     s2_error error{};
@@ -534,8 +610,13 @@ void parse_embedded_meshes(s2_model& model)
 
     s2_kv3_value root = kv_root(document);
     const auto embedded = kv_get(document, root, "embedded_meshes");
+    int32_t embedded_position = 0;
     for (s2_kv3_value mesh_value : kv_array(document, embedded)) {
         EmbeddedMesh mesh;
+        mesh.mesh_index = embedded_position++;
+        if (auto value = kv_get(document, mesh_value, "m_nMeshIndex")) {
+            mesh.mesh_index = static_cast<int32_t>(kv_int(*value));
+        }
         mesh.name = kv_string(kv_require(document, mesh_value, "m_Name"));
         mesh.data_block = static_cast<int32_t>(kv_int(kv_require(document, mesh_value, "m_nDataBlock")));
         mesh.vertex_buffers =
@@ -641,6 +722,15 @@ void build_mesh(s2_model& model, const ModelSlot& slot, DecodedMesh& out)
     const DrawCall& draw = mesh.draw_calls[slot.draw_call];
 
     out.material = draw.material;
+    out.mesh_index = mesh.mesh_index;
+    const auto mask_at = [](const std::vector<uint64_t>& masks, int32_t mesh_index) -> uint64_t {
+        if (mesh_index < 0 || static_cast<size_t>(mesh_index) >= masks.size()) {
+            return 0;
+        }
+        return masks[static_cast<size_t>(mesh_index)];
+    };
+    out.lod_mask = mask_at(model.lod_masks, mesh.mesh_index);
+    out.mesh_group_mask = mask_at(model.mesh_group_masks, mesh.mesh_index);
 
     // Merge attributes from all vertex buffers used by the draw call.
     size_t vertex_count = 0;
@@ -769,6 +859,7 @@ s2_result s2_model_from_resource(const s2_resource* resource, s2_model** out, s2
         *out = nullptr;
         auto model = std::make_unique<s2_model>();
         model->resource = const_cast<s2_resource*>(resource);
+        parse_model_info(*model);
         parse_embedded_meshes(*model);
         // Only retain once parsing succeeded.
         s2_resource_retain(model->resource);
@@ -828,6 +919,170 @@ s2_result s2_model_mesh_at(const s2_model* model, size_t index, s2_mesh_view* ou
             out->bounds_max[c] = mesh.bounds_max[c];
         }
         out->material_path = mesh.material.c_str();
+        out->mesh_index = mesh.mesh_index;
+        out->lod_mask = mesh.lod_mask;
+        out->mesh_group_mask = mesh.mesh_group_mask;
+    });
+}
+uint32_t s2_model_lod_level_count(const s2_model* model)
+{
+    try {
+        const s2_model* handle = check_handle(model);
+        uint64_t combined = 0;
+        for (uint64_t mask : handle->lod_masks) {
+            combined |= mask;
+        }
+        const uint32_t from_mask =
+            static_cast<uint32_t>(std::bit_width(combined));
+        return std::max(from_mask, static_cast<uint32_t>(handle->lod_switch_distances.size()));
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_model_lod_switch_distance(const s2_model* model, uint32_t level, float* out, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_model* handle = check_handle(model);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "switch distance requires an output value");
+        }
+        if (level >= handle->lod_switch_distances.size()) {
+            s2::fail(S2_ERR_BOUNDS, "LOD level has no switch distance");
+        }
+        *out = handle->lod_switch_distances[level];
+    });
+}
+
+uint64_t s2_model_mesh_lod_mask(const s2_model* model, int32_t mesh_index)
+{
+    try {
+        const s2_model* handle = check_handle(model);
+        if (mesh_index < 0 || static_cast<size_t>(mesh_index) >= handle->lod_masks.size()) {
+            return 0;
+        }
+        return handle->lod_masks[static_cast<size_t>(mesh_index)];
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool s2_model_mesh_in_lod(const s2_model* model, int32_t mesh_index, uint32_t level)
+{
+    try {
+        const s2_model* handle = check_handle(model);
+        if (mesh_index < 0 || static_cast<size_t>(mesh_index) >= handle->lod_masks.size()) {
+            return true; // no entry: present in every level
+        }
+        if (level >= 64) {
+            return false;
+        }
+        return (handle->lod_masks[static_cast<size_t>(mesh_index)] & (1ull << level)) != 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+size_t s2_model_mesh_count_for_lod(const s2_model* model, uint32_t level)
+{
+    try {
+        const s2_model* handle = check_handle(model);
+        size_t count = 0;
+        for (const ModelSlot& slot : handle->slots) {
+            if (s2_model_mesh_in_lod(handle, handle->embedded[slot.embedded].mesh_index, level)) {
+                ++count;
+            }
+        }
+        return count;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int32_t s2_model_select_lod(const s2_model* model, float metric)
+{
+    try {
+        const s2_model* handle = check_handle(model);
+        uint64_t combined = 0;
+        for (uint64_t mask : handle->lod_masks) {
+            combined |= mask;
+        }
+        if (combined == 0) {
+            return 0;
+        }
+        int32_t target = std::countr_zero(combined);
+        for (uint32_t level = 0; level < 64; ++level) {
+            if ((combined & (1ull << level)) == 0) {
+                continue;
+            }
+            if (level < handle->lod_switch_distances.size() &&
+                handle->lod_switch_distances[level] <= metric) {
+                target = static_cast<int32_t>(level);
+            }
+        }
+        return target;
+    } catch (...) {
+        return 0;
+    }
+}
+
+uint64_t s2_model_default_mesh_group_mask(const s2_model* model)
+{
+    try {
+        return check_handle(model)->default_mesh_group_mask;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t s2_model_mesh_group_count(const s2_model* model)
+{
+    try {
+        return check_handle(model)->mesh_group_names.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_model_mesh_group_name_at(const s2_model* model, size_t index, const char** out,
+                                      s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_model* handle = check_handle(model);
+        if (out == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "mesh group name requires an output pointer");
+        }
+        if (index >= handle->mesh_group_names.size()) {
+            s2::fail(S2_ERR_BOUNDS, "mesh group index out of range");
+        }
+        *out = handle->mesh_group_names[index].c_str();
+    });
+}
+
+size_t s2_model_reference_mesh_count(const s2_model* model)
+{
+    try {
+        return check_handle(model)->reference_meshes.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
+s2_result s2_model_reference_mesh_at(const s2_model* model, size_t index, int32_t* mesh_index,
+                                     uint64_t* lod_mask, const char** name, s2_error* error)
+{
+    return s2::guard(error, [&] {
+        const s2_model* handle = check_handle(model);
+        if (mesh_index == nullptr || lod_mask == nullptr || name == nullptr) {
+            s2::fail(S2_ERR_INVALID_ARGUMENT, "reference mesh requires all output pointers");
+        }
+        if (index >= handle->reference_meshes.size()) {
+            s2::fail(S2_ERR_BOUNDS, "reference mesh index out of range");
+        }
+        const auto& reference = handle->reference_meshes[index];
+        *mesh_index = reference.mesh_index;
+        *lod_mask = reference.lod_mask;
+        *name = reference.name.c_str();
     });
 }
 

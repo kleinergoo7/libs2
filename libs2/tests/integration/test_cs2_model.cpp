@@ -92,6 +92,7 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
             REQUIRE(mesh.indices[k] < mesh.vertex_count);
         }
         CHECK(mesh.bounds_min[0] <= mesh.bounds_max[0]);
+        CHECK(mesh.lod_mask == 0xFF); // both AK-47 bodies are in every LOD level
         CHECK(mesh.bounds_min[1] <= mesh.bounds_max[1]);
         CHECK(mesh.bounds_min[2] <= mesh.bounds_max[2]);
 
@@ -110,4 +111,23 @@ TEST_CASE("CS2 AK-47 model decodes into meshes")
     }
     CHECK(total_vertices > 0);
     CHECK(total_indices > 0);
+
+    // Real LOD/group tables from the AK-47 DATA block: masks 0xFF, no switch
+    // distances, default mesh group selects body_hd (mesh index 1).
+    CHECK(s2_model_lod_level_count(model.model) == 8);
+    CHECK(s2_model_select_lod(model.model, 1000.0f) == 0);
+    CHECK(s2_model_default_mesh_group_mask(model.model) == 1);
+    CHECK(s2_model_mesh_lod_mask(model.model, 1) == 0xFF);
+    CHECK(s2_model_mesh_in_lod(model.model, 0, 0));
+    CHECK(s2_model_mesh_in_lod(model.model, 1, 7));
+    CHECK(s2_model_reference_mesh_count(model.model) == 0);
+
+    s2_mesh_view legacy{};
+    REQUIRE(s2_model_mesh_at(model.model, 0, &legacy, &error) == S2_OK);
+    CHECK(legacy.mesh_index == 0);
+    CHECK(legacy.mesh_group_mask == 2);
+    s2_mesh_view hd{};
+    REQUIRE(s2_model_mesh_at(model.model, 2, &hd, &error) == S2_OK);
+    CHECK(hd.mesh_index == 1);
+    CHECK(hd.mesh_group_mask == 1);
 }
