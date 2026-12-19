@@ -1,0 +1,50 @@
+libs2 — third-party attributions
+================================
+
+libs2 itself is MIT licensed (see LICENSE). The following components are
+vendored or referenced:
+
+ValveResourceFormat (MIT)
+  Copyright (c) 2015 ValveResourceFormat Contributors
+  Format knowledge and algorithms for the VPK directory tree, compiled
+  resource blocks, RERL/XREF layout, binary KV3 (versions 1-5), VTex
+  headers/mips, model mesh descriptors and compressed-normal unpacking were
+  ported from this project with attribution in the corresponding source
+  files. https://github.com/ValveResourceFormat/ValveResourceFormat
+  https://github.com/ValveResourceFormat/ValvePak
+
+ValveKeyValue (MIT)
+  Copyright (c) 2015 ValveResourceFormat Contributors
+  The text KV3 grammar (header, flags, literals, comments, multiline
+  strings) follows this project's KV3 reader.
+  https://github.com/SteamDatabase/ValveKeyValue
+
+LZ4 (BSD-2-Clause)
+  Copyright (c) 2011-2020, Yann Collet. Vendored in libs2/third_party/lz4.*
+  https://github.com/lz4/lz4
+
+bcdec (public domain / MIT)
+  Single-header BC1-BC7 block decoder by Rich Geldreich.
+  https://github.com/iOrange/bcdec
+
+meshoptimizer (MIT)
+  Copyright (c) 2016-2024, Arseny Kapoulkine. Vertex/index buffer codecs
+  (src/vertexcodec.cpp, src/indexcodec.cpp) vendored in
+  libs2/third_party/meshoptimizer/.
+  https://github.com/zeux/meshoptimizer
+
+doctest (MIT)
+  Copyright (c) 2016-2024 Viktor Kirilov. Test framework (tests only).
+  https://github.com/doctest/doctest
+
+stb_image_write (MIT / public domain)
+  Copyright (c) 2017 Sean Barrett. Screenshot PNG writing (tools only).
+  https://github.com/nothings/stb
+
+zstd (BSD-2-Clause / GPLv2)
+  Used as a system library; not vendored.
+  https://github.com/facebook/zstd
+
+No proprietary game assets are included in this repository. Integration
+tests read them from a local game installation at runtime and skip when it
+is absent.

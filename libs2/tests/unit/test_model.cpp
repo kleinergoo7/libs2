@@ -1,0 +1,297 @@
+// Synthetic model tests: a hand-built compiled resource with one embedded
+// mesh. These run without a CS2 installation, unlike the integration tests.
+#include <doctest.h>
+#include <libs2/s2_model.h>
+#include <libs2/s2_resource.h>
+
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+void append_u16(std::vector<uint8_t>& out, uint16_t v)
+{
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t v)
+{
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    }
+}
+
+// Builds a compiled resource from (block type, payload) pairs.
+std::vector<uint8_t> make_resource(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& blocks)
+{
+    const uint32_t directory_start = 16;
+    const uint32_t data_start = directory_start + static_cast<uint32_t>(blocks.size()) * 12;
+
+    std::vector<uint8_t> out;
+    append_u32(out, 0); // declared size, patched below
+    append_u16(out, 12);
+    append_u16(out, 1);
+    append_u32(out, 8);
+    append_u32(out, static_cast<uint32_t>(blocks.size()));
+
+    uint32_t offset = data_start;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const uint32_t entry = directory_start + static_cast<uint32_t>(i) * 12;
+        append_u32(out, blocks[i].first);
+        append_u32(out, offset - (entry + 4));
+        append_u32(out, static_cast<uint32_t>(blocks[i].second.size()));
+        offset += static_cast<uint32_t>(blocks[i].second.size());
+    }
+    for (const auto& [type, payload] : blocks) {
+        (void)type;
+        out.insert(out.end(), payload.begin(), payload.end());
+    }
+
+    const uint32_t total = static_cast<uint32_t>(out.size());
+    std::memcpy(out.data(), &total, 4);
+    return out;
+}
+
+std::vector<uint8_t> text_bytes(const char* text)
+{
+    return std::vector<uint8_t>(text, text + std::strlen(text) + 1);
+}
+
+// One quad: positions (0..1), uv == position.xy, stride 20 bytes.
+std::vector<uint8_t> make_vertices()
+{
+    const float verts[][5] = {
+        {0, 0, 0, 0, 0},
+        {1, 0, 0, 1, 0},
+        {1, 1, 0, 1, 1},
+        {0, 1, 0, 0, 1},
+    };
+    std::vector<uint8_t> data;
+    for (const auto& vertex : verts) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(vertex);
+        data.insert(data.end(), bytes, bytes + sizeof(vertex));
+    }
+    return data;
+}
+
+std::vector<uint8_t> make_indices()
+{
+    std::vector<uint8_t> data;
+    for (uint16_t index : {0, 1, 2, 0, 2, 3}) {
+        append_u16(data, index);
+    }
+    return data;
+}
+
+const char* kCtrlTemplate = R"KV3({
+    embedded_meshes = [
+        {
+            m_Name = "synthetic"
+            m_nDataBlock = 2
+            m_vertexBuffers = [
+                {
+                    m_nBlockIndex = %d
+                    m_nElementCount = 4
+                    m_nElementSizeInBytes = 20
+                    m_bMeshoptCompressed = false
+                    m_bCompressedZSTD = false
+                    m_inputLayoutFields = [
+                        { m_pSemanticName = "POSITION" m_nSemanticIndex = 0 m_Format = 6 m_nOffset = 0 },
+                        { m_pSemanticName = "TEXCOORD" m_nSemanticIndex = 0 m_Format = 16 m_nOffset = 12 }
+                    ]
+                }
+            ]
+            m_indexBuffers = [
+                {
+                    m_nBlockIndex = 1
+                    m_nElementCount = 6
+                    m_nElementSizeInBytes = 2
+                    m_bMeshoptCompressed = false
+                    m_bCompressedZSTD = false
+                    m_inputLayoutFields = []
+                }
+            ]
+        }
+    ]
+})KV3";
+
+const char* kMdatTemplate = R"KV3({
+    m_sceneObjects = [
+        {
+            m_vMinBounds = [0, 0, 0]
+            m_vMaxBounds = [1, 1, 0]
+            m_drawCalls = [
+                {
+                    m_nVertexCount = 4
+                    m_nIndexCount = 6
+                    m_nBaseVertex = 0
+                    m_nStartIndex = 0
+                    m_indexBuffer = { m_hBuffer = 0 }
+                    m_vertexBuffers = [ { m_hBuffer = 0 } ]
+                    m_material = "materials/synthetic.vmat"
+                    m_nPrimitiveType = %d
+                }
+            ]
+        }
+    ]
+})KV3";
+
+std::string format_text(const char* templ, int value)
+{
+    char buffer[4096];
+    std::snprintf(buffer, sizeof(buffer), templ, value);
+    return buffer;
+}
+
+struct ResourceHandle {
+    s2_resource* resource = nullptr;
+    ~ResourceHandle() { s2_resource_release(resource); }
+};
+
+struct ModelHandle {
+    s2_model* model = nullptr;
+    ~ModelHandle() { s2_model_free(model); }
+};
+
+// Builds a synthetic model resource. vertex_block overrides the vertex
+// payload (for truncation tests).
+std::vector<uint8_t> make_model_resource(int vertex_block_index, int primitive_type,
+                                         const std::vector<uint8_t>* vertex_override = nullptr)
+{
+    const std::string ctrl = format_text(kCtrlTemplate, vertex_block_index);
+    const std::string mdat = format_text(kMdatTemplate, primitive_type);
+    std::vector<uint8_t> vertices = vertex_override != nullptr ? *vertex_override : make_vertices();
+    return make_resource({
+        {S2_BLOCK_MVTX, std::move(vertices)},
+        {S2_BLOCK_MIDX, make_indices()},
+        {S2_BLOCK_MDAT, text_bytes(mdat.c_str())},
+        {S2_BLOCK_CTRL, text_bytes(ctrl.c_str())},
+    });
+}
+
+} // namespace
+
+TEST_CASE("model rejects invalid arguments")
+{
+    s2_error error{};
+    s2_model* model = nullptr;
+    CHECK(s2_model_from_resource(nullptr, &model, &error) == S2_ERR_INVALID_ARGUMENT);
+    CHECK(model == nullptr);
+    CHECK(s2_model_mesh_count(nullptr) == 0);
+}
+
+TEST_CASE("synthetic model decodes one quad mesh")
+{
+    const std::vector<uint8_t> bytes = make_model_resource(0, 5);
+    ResourceHandle resource;
+    s2_error error{};
+    REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), "synthetic.vmdl_c", &resource.resource,
+                                    &error) == S2_OK);
+
+    ModelHandle model;
+    REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+    REQUIRE(s2_model_mesh_count(model.model) == 1);
+
+    s2_mesh_view mesh{};
+    REQUIRE(s2_model_mesh_at(model.model, 0, &mesh, &error) == S2_OK);
+    CHECK(mesh.vertex_count == 4);
+    CHECK(mesh.index_count == 6);
+    REQUIRE(mesh.positions != nullptr);
+    REQUIRE(mesh.uvs != nullptr);
+    CHECK(mesh.normals == nullptr);
+    CHECK(std::string(mesh.material_path) == "materials/synthetic.vmat");
+
+    const float expected_positions[][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    for (size_t v = 0; v < 4; ++v) {
+        for (int c = 0; c < 3; ++c) {
+            CHECK(mesh.positions[v * 3 + c] == doctest::Approx(expected_positions[v][c]));
+        }
+        CHECK(mesh.uvs[v * 2 + 0] == doctest::Approx(expected_positions[v][0]));
+        CHECK(mesh.uvs[v * 2 + 1] == doctest::Approx(expected_positions[v][1]));
+    }
+
+    const uint32_t expected_indices[] = {0, 1, 2, 0, 2, 3};
+    for (size_t i = 0; i < 6; ++i) {
+        CHECK(mesh.indices[i] == expected_indices[i]);
+    }
+
+    CHECK(mesh.bounds_min[0] == doctest::Approx(0.0f));
+    CHECK(mesh.bounds_min[1] == doctest::Approx(0.0f));
+    CHECK(mesh.bounds_max[0] == doctest::Approx(1.0f));
+    CHECK(mesh.bounds_max[1] == doctest::Approx(1.0f));
+    CHECK(mesh.bounds_max[2] == doctest::Approx(0.0f));
+
+    SUBCASE("second access returns the cached mesh")
+    {
+        s2_mesh_view again{};
+        REQUIRE(s2_model_mesh_at(model.model, 0, &again, &error) == S2_OK);
+        CHECK(again.positions == mesh.positions);
+        CHECK(again.indices == mesh.indices);
+    }
+
+    SUBCASE("out of range mesh index")
+    {
+        s2_mesh_view out_of_range{};
+        CHECK(s2_model_mesh_at(model.model, 7, &out_of_range, &error) == S2_ERR_BOUNDS);
+    }
+}
+
+TEST_CASE("synthetic model rejects malformed descriptions")
+{
+    s2_error error{};
+
+    SUBCASE("missing CTRL block")
+    {
+        const std::vector<uint8_t> bytes = make_resource({
+            {S2_BLOCK_MVTX, make_vertices()},
+            {S2_BLOCK_MIDX, make_indices()},
+            {S2_BLOCK_MDAT, text_bytes(format_text(kMdatTemplate, 5).c_str())},
+        });
+        ResourceHandle resource;
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        CHECK(s2_model_from_resource(resource.resource, &model.model, &error) == S2_ERR_PARSE);
+    }
+
+    SUBCASE("non-triangle draw calls are excluded")
+    {
+        const std::vector<uint8_t> bytes = make_model_resource(0, 0);
+        ResourceHandle resource;
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+        CHECK(s2_model_mesh_count(model.model) == 0);
+    }
+
+    SUBCASE("vertex block index out of range")
+    {
+        const std::vector<uint8_t> bytes = make_model_resource(9, 5);
+        ResourceHandle resource;
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+        s2_mesh_view mesh{};
+        CHECK(s2_model_mesh_at(model.model, 0, &mesh, &error) == S2_ERR_BOUNDS);
+    }
+
+    SUBCASE("truncated vertex data")
+    {
+        std::vector<uint8_t> truncated = make_vertices();
+        truncated.resize(40); // descriptor promises 4 * 20 bytes
+        const std::vector<uint8_t> bytes = make_model_resource(0, 5, &truncated);
+        ResourceHandle resource;
+        REQUIRE(s2_resource_from_memory(bytes.data(), bytes.size(), nullptr, &resource.resource,
+                                        &error) == S2_OK);
+        ModelHandle model;
+        REQUIRE(s2_model_from_resource(resource.resource, &model.model, &error) == S2_OK);
+        s2_mesh_view mesh{};
+        CHECK(s2_model_mesh_at(model.model, 0, &mesh, &error) == S2_ERR_PARSE);
+    }
+}

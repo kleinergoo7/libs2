@@ -1,0 +1,81 @@
+# Supported formats and limitations
+
+Everything below is verified against a real Counter-Strike 2 installation
+(145,331 entries in `game/csgo/pak01_dir.vpk`). Unsupported inputs fail with
+`S2_ERR_UNSUPPORTED` or `S2_ERR_PARSE`; nothing is silently guessed.
+
+## Containers
+
+| Format | Support | Notes |
+|---|---|---|
+| VPK v1 | read | directory tree, preload bytes |
+| VPK v2 | read | split `_dir/_000…_NNN` archives, embedded data (`0x7fff`), lazy archive handles with `pread` |
+| Loose files | via asset source paths | same logical-path resolution |
+
+## Compiled resources (`*_c`)
+
+- Header version 12 (current), `fileSize / headerVersion / version /
+  blockOffset / blockCount`, 12-byte block entries with self-relative
+  offsets, strict bounds validation.
+- Blocks exposed by type: `RERL` (external references, parsed),
+  `RED2`, `DATA`, `VBIB` (not yet), `MDAT`, `MVTX`, `MIDX`, `ANIM`
+  (not yet), `ASEQ`, `AGRP`, `CTRL`, `INSG`, `PHYS`, …
+- `DATA` autodetection: KV3 text, binary KV3, or opaque bytes.
+
+## KV3
+
+| Encoding | Support |
+|---|---|
+| Text (`<!-- kv3 … -->`) | full: header, comments, flags (`resource:` etc.), objects, arrays, typed arrays, binary blobs, multiline strings, int/uint/double keywords |
+| Binary v1–v5 | header incl. three buffer layouts (v5), lanes, string tables, typed/byte-length/auxiliary arrays, legacy flag conversion (v<3) |
+| Binary compression | none / LZ4 / Zstd (buffer level). **Binary blobs (`countBlocks > 0`) are not supported yet** and report `S2_ERR_UNSUPPORTED`. |
+
+## Textures (VTex)
+
+- Header v1: size, format, mips, extra-data table (`COMPRESSED_MIP_SIZE`).
+- Streaming mip tail after the DATA block, smallest mip first.
+- Mip compression: none / LZ4 / Zstd.
+- Formats decoded to RGBA8: BC7, BC6H (as float→UNORM), DXT1 (BC1),
+  DXT5 (BC3), ATI1N (BC4), ATI2N (BC5), RGBA8888, BGRA8888, IA88, I8, A8,
+  R8_UNORM, R16, RG1616, RGBA16161616, R16F/RG1616F/RGBA16161616F,
+  R32F/RG3232F/RGB323232F/RGBA32323232F, R32_UINT.
+- Not yet: ETC2/EAC families, JPEG/PNG/WebP-carried textures, cube/array
+  *rendering* (data layout is handled; viewer shows slice 0 only in
+  practice).
+
+## Models / meshes
+
+- Embedded meshes via `CTRL.embedded_meshes` → `MDAT` scene objects →
+  draw calls (`m_vertexBuffers`, `m_indexBuffer`, `m_nBaseVertex`,
+  `m_nStartIndex`, `m_nIndexCount`, material path).
+- Vertex/index buffers: raw, Zstd, meshopt (vertex/index codecs), and
+  Zstd+meshopt, selected per descriptor (`m_bCompressedZSTD`,
+  `m_bMeshoptCompressed`). `m_bCompressedZ3` is unsupported.
+- Attributes decoded to plain arrays: `POSITION` (R32G32B32_FLOAT,
+  R32G32B32A32_FLOAT, R16G16B16A16_FLOAT), `NORMAL` (float, packed
+  R32_UINT v2, R8G8B8A8_UNORM v1), `TEXCOORD0` (R32G32_FLOAT, R16G16_FLOAT,
+  R16G16_UNORM, R16G16_SNORM, R16G16_SINT, R16G16_UINT, R8G8B8A8_UNORM).
+- Indexed (u16/u32) and non-indexed triangle draw calls.
+- **Not yet:** skinning/blend attributes are parsed by layout but not
+  applied (bind pose), morphs, meshlets (`MSLT`), tools buffers, LOD
+  selection API (viewer picks the largest draw call as a heuristic),
+  referenced external meshes (`m_refMeshes`).
+
+## Materials (VMAT)
+
+- `m_shaderName`, and texture parameters (`m_textureParams`: name + path,
+  typically `g_tColor`, `g_tNormal`, …).
+- Not yet: int/float/vector/string params, dynamic attributes, shader
+  feature evaluation.
+
+## Dependencies
+
+- Asset source resolves logical paths (`materials/….vmat`) to compiled
+  paths (`….vmat_c`) inside a VPK.
+- Not yet: full transitive closure API with cycle reporting, runtime cache,
+  asynchronous loading. (Planned milestones.)
+
+## Maps / animation / sound
+
+Not implemented yet (milestones 6+). VPK entries of those types are listed
+but not decoded.

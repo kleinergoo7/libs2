@@ -1,0 +1,12 @@
+add_executable(s2dump s2dump/main.cpp)
+target_link_libraries(s2dump PRIVATE libs2)
+libs2_set_warnings(s2dump)
+
+if(LIBS2_BUILD_VIEWER)
+    find_package(X11 REQUIRED)
+    find_library(OPENGL_LIBRARY NAMES GL REQUIRED)
+    add_executable(s2viewer s2viewer/main.cpp)
+    target_include_directories(s2viewer SYSTEM PRIVATE "${LIBS2_THIRD_PARTY_DIR}")
+    target_link_libraries(s2viewer PRIVATE libs2 ${X11_LIBRARIES} ${OPENGL_LIBRARY})
+    libs2_set_warnings(s2viewer)
+endif()
