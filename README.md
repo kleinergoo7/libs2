@@ -75,6 +75,11 @@ speed, `,`/`.` step one frame, `w` wireframe, `t` textures, `m` normal maps,
 `d` grid, `b` skeleton, `e` entity markers, `l`/`L` step LODs and `g` cycles
 mesh groups. Left-clicking picks the nearest mesh and highlights its bounds.
 
+Map views draw solid geometry only: effect materials (smoke, lightshafts) are
+skipped, and CS2's layered world materials are shown from their base color
+texture because the vertex blend values the blend needs are not exposed by the
+mesh API yet. Baked lightmaps are not applied either.
+
 ## Inspector
 
 ```sh

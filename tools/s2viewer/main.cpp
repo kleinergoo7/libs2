@@ -71,6 +71,7 @@ struct MaterialTextures {
     GLuint normal = 0;
     GLuint roughness = 0;
     GLuint metalness = 0;
+    bool is_effect = false;
 };
 
 struct GpuMesh {
@@ -328,6 +329,8 @@ MaterialTextures make_material_textures(const GlFunctions& gl, const std::vector
     s2_material* material = nullptr;
     s2_error error{};
     if (s2_material_from_resource(material_resource, &material, &error) == S2_OK) {
+        const char* shader = s2_material_shader_name(material);
+        result.is_effect = shader != nullptr && std::strstr(shader, "effects") != nullptr;
         result.albedo = make_param_texture(gl, sources, material, "g_tColor", true, mip_level, result.albedo);
         result.normal = make_param_texture(gl, sources, material, "g_tNormal", false, mip_level, result.normal);
         result.roughness =
@@ -1246,6 +1249,11 @@ int main(int argc, char** argv)
             const bool group_ok =
                 mesh.group_mask == 0 || group_mask == 0 || (mesh.group_mask & group_mask) != 0;
             if (!lod_ok || !group_ok) {
+                continue;
+            }
+            // Effect materials (smoke, lightshafts) are additive or
+            // translucent; as opaque geometry they just hide the map.
+            if (map != nullptr && mesh.textures.is_effect) {
                 continue;
             }
             const WorldBounds world = mesh_world_bounds(mesh);
