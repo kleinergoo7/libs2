@@ -66,6 +66,10 @@ void transform_point(const Mat4& m, const float in[3], float out[3])
 // Asset loading
 // ---------------------------------------------------------------------------
 
+// Uploaded textures keyed by "path#mip": many materials share the same
+// textures, and uploading them once saves both time and VRAM.
+using TextureCache = std::map<std::string, GLuint>;
+
 struct MaterialTextures {
     GLuint albedo = 0;
     GLuint normal = 0;
@@ -264,8 +268,8 @@ GLuint make_solid_texture(const GlFunctions& gl, uint8_t r, uint8_t g, uint8_t b
 // Loads one material texture parameter; returns `fallback` when absent or
 // undecodable. Albedo uploads as sRGB, data textures stay linear.
 GLuint make_param_texture(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
-                          s2_material* material, const char* parameter, bool srgb, uint32_t mip_level,
-                          GLuint fallback)
+                          TextureCache& cache, s2_material* material, const char* parameter, bool srgb,
+                          uint32_t mip_level, GLuint fallback)
 {
     const char* path = nullptr;
     s2_error error{};
@@ -273,6 +277,10 @@ GLuint make_param_texture(const GlFunctions& gl, const std::vector<s2_asset_sour
         s2_material_find_texture_param(material, parameter, &path, &error) != S2_OK || path == nullptr ||
         path[0] == '\0') {
         return fallback;
+    }
+    const std::string cache_key = std::string(path) + "#" + std::to_string(mip_level);
+    if (const auto cached = cache.find(cache_key); cached != cache.end()) {
+        return cached->second;
     }
     s2_resource* texture_resource = load_resource(sources, path, "texture");
     if (texture_resource == nullptr) {
@@ -307,11 +315,13 @@ GLuint make_param_texture(const GlFunctions& gl, const std::vector<s2_asset_sour
     if (texture_id == 0) {
         return fallback;
     }
+    cache.emplace(cache_key, texture_id);
     return texture_id;
 }
 
 MaterialTextures make_material_textures(const GlFunctions& gl, const std::vector<s2_asset_source*>& sources,
-                                        const char* material_path, uint32_t mip_level = 0)
+                                        TextureCache& cache, const char* material_path,
+                                        uint32_t mip_level = 0)
 {
     MaterialTextures result;
     result.albedo = make_solid_texture(gl, 128, 128, 128, 255);
@@ -331,12 +341,12 @@ MaterialTextures make_material_textures(const GlFunctions& gl, const std::vector
     if (s2_material_from_resource(material_resource, &material, &error) == S2_OK) {
         const char* shader = s2_material_shader_name(material);
         result.is_effect = shader != nullptr && std::strstr(shader, "effects") != nullptr;
-        result.albedo = make_param_texture(gl, sources, material, "g_tColor", true, mip_level, result.albedo);
-        result.normal = make_param_texture(gl, sources, material, "g_tNormal", false, mip_level, result.normal);
+        result.albedo = make_param_texture(gl, sources, cache, material, "g_tColor", true, mip_level, result.albedo);
+        result.normal = make_param_texture(gl, sources, cache, material, "g_tNormal", false, mip_level, result.normal);
         result.roughness =
-            make_param_texture(gl, sources, material, "g_tRoughness", false, mip_level, result.roughness);
+            make_param_texture(gl, sources, cache, material, "g_tRoughness", false, mip_level, result.roughness);
         result.metalness =
-            make_param_texture(gl, sources, material, "g_tMetalness", false, mip_level, result.metalness);
+            make_param_texture(gl, sources, cache, material, "g_tMetalness", false, mip_level, result.metalness);
         s2_material_free(material);
     } else {
         std::fprintf(stderr, "warning: material '%s' not usable: %s\n", material_path, error.message);
@@ -450,15 +460,26 @@ int main(int argc, char** argv)
     int64_t map_limit = -1;
     int width = 1280;
     int height = 800;
+    int mip_override = -1;
     bool hud_override = false;
 
     const std::string usage =
         std::string("usage: ") + argv[0] +
-        " [--vpk pak01_dir.vpk] [--screenshot out.png] [--width W] [--height H] [--hud] "
+        " [--vpk pak01_dir.vpk] [--screenshot out.png] [--width W] [--height H] [--mip N] [--hud] "
         "[--wireframe] [--pose-bone N --pose-angle DEG] [--clip NAME --time SEC] "
         "[--ag2 PATH --flex NAME=WEIGHT] [--sequence NAME --pose P0 --pose1 P1] "
         "[--root-motion] [--list-clips] [--list-sequences] "
         "[model | --map NAME [--map-limit N]]\n";
+
+    const auto parse_dimension = [](const char* text, const char* what) -> int {
+        char* end = nullptr;
+        const long value = std::strtol(text, &end, 10);
+        if (end == text || *end != '\0' || value <= 0 || value > 16384) {
+            std::fprintf(stderr, "invalid %s '%s'\n", what, text);
+            return -1;
+        }
+        return static_cast<int>(value);
+    };
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -504,9 +525,24 @@ int main(int argc, char** argv)
         } else if (arg == "--map-limit" && i + 1 < argc) {
             map_limit = std::atoll(argv[++i]);
         } else if (arg == "--width" && i + 1 < argc) {
-            width = std::max(1, std::atoi(argv[++i]));
+            width = parse_dimension(argv[++i], "width");
+            if (width < 0) {
+                return 2;
+            }
         } else if (arg == "--height" && i + 1 < argc) {
-            height = std::max(1, std::atoi(argv[++i]));
+            height = parse_dimension(argv[++i], "height");
+            if (height < 0) {
+                return 2;
+            }
+        } else if (arg == "--mip" && i + 1 < argc) {
+            char* end = nullptr;
+            const char* text = argv[++i];
+            const long value = std::strtol(text, &end, 10);
+            if (end == text || *end != '\0' || value < 0 || value > 15) {
+                std::fprintf(stderr, "invalid mip level '%s'\n", text);
+                return 2;
+            }
+            mip_override = static_cast<int>(value);
         } else if (arg == "--hud") {
             hud_override = true;
         } else if (arg == "--help") {
@@ -531,7 +567,7 @@ int main(int argc, char** argv)
     s2_map* map = nullptr;
     s2_asset_source* map_source = nullptr;
     std::vector<s2_asset_source*> texture_sources{source};
-    uint32_t texture_mip = 0;
+    uint32_t texture_mip = mip_override >= 0 ? static_cast<uint32_t>(mip_override) : 0;
 
     bool textures_enabled = true;
     bool normal_mapping_enabled = true;
@@ -574,7 +610,9 @@ int main(int argc, char** argv)
             return 1;
         }
         texture_sources = {map_source, source};
-        texture_mip = 3;
+        if (mip_override < 0) {
+            texture_mip = 3; // world textures are large; mip 3 keeps map loading cheap
+        }
         std::printf("map '%s': %zu instances, %zu entities\n", map_name.c_str(),
                     s2_map_instance_count(map), s2_map_entity_count(map));
         size_t mesh_base = 0;
@@ -589,13 +627,12 @@ int main(int argc, char** argv)
             }
             const char* instance_path = nullptr;
             float transform[12] = {};
-            s2_map_instance_at(map, inst, &instance_path, transform, &error);
-            Mat4 instance_mat = identity();
-            for (int row = 0; row < 3; ++row) {
-                for (int col = 0; col < 4; ++col) {
-                    instance_mat[static_cast<size_t>(col * 4 + row)] = transform[row * 4 + col];
-                }
+            if (s2_map_instance_at(map, inst, &instance_path, transform, &error) != S2_OK) {
+                std::fprintf(stderr, "instance %zu: %s\n", inst, error.message);
+                mesh_base += instance_meshes;
+                continue;
             }
+            const Mat4 instance_mat = viewer::from_transform_3x4(transform);
             for (size_t j = 0; j < instance_meshes; ++j) {
                 s2_mesh_view view{};
                 uint32_t instance_index = 0;
@@ -686,8 +723,9 @@ int main(int argc, char** argv)
     XSetWindowAttributes window_attrs{};
     window_attrs.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
                               PointerMotionMask | StructureNotifyMask;
-    window_attrs.colormap = XCreateColormap(display, RootWindow(display, visual->screen),
-                                           visual->visual, AllocNone);
+    const Colormap colormap = XCreateColormap(display, RootWindow(display, visual->screen),
+                                             visual->visual, AllocNone);
+    window_attrs.colormap = colormap;
     window_attrs.background_pixel = BlackPixel(display, visual->screen);
     Window window = XCreateWindow(display, RootWindow(display, visual->screen), 0, 0,
                                   static_cast<unsigned int>(width),
@@ -737,7 +775,8 @@ int main(int argc, char** argv)
         }
     }
 
-    std::map<std::string, MaterialTextures> texture_cache;
+    std::map<std::string, MaterialTextures> material_cache;
+    TextureCache texture_cache;
     Scene scene;
     for (int c = 0; c < 3; ++c) {
         scene.center[c] = (overall_min[c] + overall_max[c]) * 0.5f;
@@ -908,9 +947,10 @@ int main(int argc, char** argv)
         gl.enable_vertex_attrib_array(5);
         gl.bind_vertex_array(0);
 
-        auto [it, inserted] = texture_cache.try_emplace(gpu.material, MaterialTextures{});
+        auto [it, inserted] = material_cache.try_emplace(gpu.material, MaterialTextures{});
         if (inserted) {
-            it->second = make_material_textures(gl, texture_sources, gpu.material.c_str(), texture_mip);
+            it->second = make_material_textures(gl, texture_sources, texture_cache, gpu.material.c_str(),
+                                               texture_mip);
         }
         gpu.textures = it->second;
         scene.meshes.push_back(gpu);
@@ -1196,6 +1236,9 @@ int main(int argc, char** argv)
             if (!lod_ok || !group_ok) {
                 continue;
             }
+            if (map != nullptr && mesh.textures.is_effect) {
+                continue;
+            }
             const WorldBounds world = mesh_world_bounds(mesh);
             const float distance = viewer::ray_aabb(ray, world.min, world.max);
             if (distance >= 0.0f && distance < best_distance) {
@@ -1421,7 +1464,8 @@ int main(int argc, char** argv)
         glXMakeCurrent(display, None, nullptr);
         glXDestroyContext(display, context);
         XDestroyWindow(display, window);
-            XCloseDisplay(display);
+        XFreeColormap(display, colormap);
+        XCloseDisplay(display);
         cleanup();
         return ok ? 0 : 1;
     }
@@ -1595,6 +1639,7 @@ int main(int argc, char** argv)
     glXMakeCurrent(display, None, nullptr);
     glXDestroyContext(display, context);
     XDestroyWindow(display, window);
+    XFreeColormap(display, colormap);
     XCloseDisplay(display);
     cleanup();
     return 0;
